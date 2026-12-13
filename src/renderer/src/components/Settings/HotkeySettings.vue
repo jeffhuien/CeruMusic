@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { desktopBridge } from '@renderer/services/desktopBridge'
 import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue'
-import { MessagePlugin } from 'tdesign-vue-next'
+import { MessagePlugin } from '@renderer/plugin/notifications'
 import type { HotkeyAction, HotkeyConfig, HotkeyStatus } from '@common/types/hotkeys'
 import { defaultHotkeyConfig } from '@common/types/hotkeys'
 import {
@@ -20,7 +21,8 @@ const hotkeyActions: Array<{ id: HotkeyAction; title: string; desc: string }> = 
   { id: 'volumeUp', title: '音量 +', desc: '全局音量提升 5%' },
   { id: 'setPlayModeSequence', title: '顺序播放', desc: '切换为顺序播放' },
   { id: 'setPlayModeRandom', title: '随机播放', desc: '切换为随机播放' },
-  { id: 'togglePlayModeSingle', title: '单曲循环切换', desc: '切换单曲循环/顺序播放' }
+  { id: 'togglePlayModeSingle', title: '单曲循环切换', desc: '切换单曲循环/顺序播放' },
+  { id: 'toggleLike', title: '喜欢/取消喜欢', desc: '切换当前播放歌曲的喜欢状态' }
 ]
 
 const inAppShortcuts: Array<{ keys: string; title: string; desc: string }> = [
@@ -58,7 +60,7 @@ const updateStatus = (status?: HotkeyStatus) => {
 const load = async () => {
   loading.value = true
   try {
-    const res = await window.api.hotkeys.get()
+    const res = await desktopBridge.api.hotkeys.get()
     const cfg = (res && res.data) as HotkeyConfig | undefined
     if (!cfg) return
     enabled.value = !!cfg.enabled
@@ -70,34 +72,30 @@ const load = async () => {
   }
 }
 
-const save = async () => {
+const save = async (): Promise<boolean> => {
   saving.value = true
   try {
     const plainBindings = { ...(toRaw(bindings.value) || {}) }
-    const res = await window.api.hotkeys.set({
+    const res = await desktopBridge.api.hotkeys.set({
       enabled: enabled.value,
       bindings: plainBindings
     })
+    // 主进程已把配置落盘（含冲突项），这里**不要**用返回值回滚用户正在编辑的
+    // 绑定 —— 否则用户一撞键就改不动了。只刷新注册状态（哪些项标红/失败）。
+    const cfg = (res && res.data) as HotkeyConfig | undefined
+    if (cfg) enabled.value = !!cfg.enabled
+    updateStatus((res as any)?.status as HotkeyStatus | undefined)
+
     if (!res?.success) {
       const errs = (res?.errors || []) as string[]
-      MessagePlugin.warning(errs[0] || res?.error || '保存失败')
-      const cfg2 = (res && res.data) as HotkeyConfig | undefined
-      if (cfg2) {
-        enabled.value = !!cfg2.enabled
-        bindings.value = { ...(cfg2.bindings || {}) }
-      }
-      updateStatus((res as any)?.status as HotkeyStatus | undefined)
-      return
+      MessagePlugin.warning(errs[0] || res?.error || '保存失败：存在冲突或无法注册的快捷键')
+      return false
     }
-    const cfg = (res && res.data) as HotkeyConfig | undefined
-    if (cfg) {
-      enabled.value = !!cfg.enabled
-      bindings.value = { ...(cfg.bindings || {}) }
-    }
-    updateStatus((res as any)?.status as HotkeyStatus | undefined)
     MessagePlugin.success('已保存')
+    return true
   } catch {
     MessagePlugin.error('保存失败')
+    return false
   } finally {
     saving.value = false
   }
@@ -119,35 +117,45 @@ const recording = ref<{
   action: HotkeyAction | null
   preview: string
   captured: string
+  rejectedMediaKey: boolean
 }>({
   visible: false,
   action: null,
   preview: '',
-  captured: ''
+  captured: '',
+  rejectedMediaKey: false
 })
 let recorder: ReturnType<typeof createHotkeyRecorder> | null = null
 
 const beginRecord = (action: HotkeyAction) => {
-  recording.value = { visible: true, action, preview: '', captured: bindings.value[action] || '' }
+  recording.value = {
+    visible: true,
+    action,
+    preview: '',
+    captured: bindings.value[action] || '',
+    rejectedMediaKey: false
+  }
   recorder?.unmount()
   recorder = createHotkeyRecorder({
     onPreviewChange: (preview) => {
       recording.value.preview = preview
+      recording.value.rejectedMediaKey = false
     },
     onCapture: (acc) => {
-      if (recording.value.action) {
+      recording.value.rejectedMediaKey = false
+      if (recording.value.action && acc) {
         const conflict = Object.entries(bindings.value).find(
-          ([k, v]) =>
-            k !== recording.value.action &&
-            (v || '').toLowerCase() === (acc || '').toLowerCase() &&
-            !!acc
+          ([k, v]) => k !== recording.value.action && (v || '').toLowerCase() === acc.toLowerCase()
         )
-        if (conflict) {
-          MessagePlugin.warning('快捷键已被其它功能占用')
-          return
-        }
+        // 只提示，不拦截：用户可以照常录入（主进程会把冲突项标为失败，
+        // 其余快捷键不受影响）。硬拦截会让用户「想改却改不了」。
+        if (conflict) MessagePlugin.warning('该按键已被其它功能占用，保存后该项会提示冲突')
       }
       recording.value.captured = acc
+    },
+    onRejected: () => {
+      // 媒体键由系统媒体会话处理，不能绑定为全局快捷键（会关闭系统媒体控制）。
+      recording.value.rejectedMediaKey = true
     },
     onCancel: () => {
       cancelRecord()
@@ -157,7 +165,13 @@ const beginRecord = (action: HotkeyAction) => {
 }
 
 const cancelRecord = () => {
-  recording.value = { visible: false, action: null, preview: '', captured: '' }
+  recording.value = {
+    visible: false,
+    action: null,
+    preview: '',
+    captured: '',
+    rejectedMediaKey: false
+  }
   recorder?.unmount()
   recorder = null
 }
@@ -291,6 +305,9 @@ const recordCanSave = computed(() => {
         <div class="preview">{{ recordPreview }}</div>
         <div class="preview sub">
           {{ recording.captured ? acceleratorToDisplay(recording.captured) : '等待输入...' }}
+        </div>
+        <div v-if="recording.rejectedMediaKey" class="rejected-hint">
+          媒体键由系统媒体控制处理，不能绑定为全局快捷键
         </div>
         <div class="tips">
           <div>按 Esc 取消</div>
@@ -426,6 +443,12 @@ const recordCanSave = computed(() => {
 
 .preview.sub {
   font-weight: 600;
+}
+
+.rejected-hint {
+  text-align: center;
+  font-size: 12px;
+  color: var(--td-error-color);
 }
 
 .tips {

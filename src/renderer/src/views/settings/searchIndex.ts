@@ -17,7 +17,7 @@ export const searchItems: SearchItem[] = [
   },
   {
     id: 'appearance-close-behavior',
-    category: 'appearance',
+    category: 'system',
     title: '关闭按钮行为',
     description: '设置点击窗口关闭按钮时的行为',
     keywords: ['退出', '最小化', '托盘']
@@ -31,37 +31,64 @@ export const searchItems: SearchItem[] = [
   },
   {
     id: 'appearance-mac-status-lyric',
-    category: 'appearance',
+    category: 'lyrics',
     title: '状态栏歌词',
     description: '在 mac 状态栏显示当前歌词并提供播放控制菜单',
     keywords: ['状态栏', '菜单栏', '歌词', 'mac', 'tray']
   },
   {
     id: 'appearance-lyric-font',
-    category: 'appearance',
+    category: 'lyrics',
     title: '歌词字体设置',
     keywords: ['字体', '大小', 'font']
   },
   {
     id: 'appearance-desktop-lyric',
-    category: 'appearance',
+    category: 'lyrics',
     title: '桌面歌词样式',
     keywords: ['桌面', '歌词', 'desktop']
   },
 
-  // AI
+  {
+    id: 'appearance-background',
+    category: 'appearance',
+    title: '全局背景',
+    keywords: ['背景', '壁纸', '透明度', '不透明度', '颜色', '模糊度', '侧栏', '导航栏']
+  },
+  {
+    id: 'playback-route-preload',
+    category: 'system',
+    title: '页面预加载',
+    keywords: ['性能', '路由', '切换', '预加载']
+  },
+  {
+    id: 'playback-smtc-hires',
+    category: 'system',
+    title: '系统媒体控件高清封面',
+    keywords: ['SMTC', '系统', '封面', '高清']
+  },
+
+  // AI Agent
   {
     id: 'ai-api-config',
     category: 'ai',
-    title: 'DeepSeek API 配置',
-    description: '配置您的 DeepSeek API Key 以使用 AI 功能',
-    keywords: ['key', 'token', '人工智能']
+    title: '连接与听歌偏好',
+    description: '连接 DeepSeek、硅基流动等智能服务密钥并设置听歌口味',
+    keywords: ['key', 'token', '小酱', '人工智能', 'ai', 'deepseek', 'siliconflow', 'openai', 'ollama']
   },
   {
-    id: 'ai-floatball',
+    id: 'ai-skills-manage',
     category: 'ai',
-    title: 'AI 浮球设置',
-    keywords: ['悬浮', '助手']
+    title: '专属习惯与内置技能',
+    description: '添加个人选歌习惯或管理小酱自带的音乐与软件技能',
+    keywords: ['小酱', '习惯', '技能', '选歌', '口味']
+  },
+  {
+    id: 'ai-tools-manage',
+    category: 'ai',
+    title: '操作安全保护开关',
+    description: '管理删除歌单、卸载插件等敏感操作的询问策略',
+    keywords: ['安全', '保护', '询问', '权限', '插件', '歌单']
   },
 
   // Playback
@@ -84,6 +111,12 @@ export const searchItems: SearchItem[] = [
     keywords: ['eq', '音效']
   },
   {
+    id: 'playback-automix',
+    category: 'playlist',
+    title: '自动混音',
+    keywords: ['无感过渡', '节拍', '最大分析时间', 'BPM', 'AutoMix']
+  },
+  {
     id: 'playback-audio-effect',
     category: 'playlist',
     title: '高级音效处理',
@@ -92,11 +125,17 @@ export const searchItems: SearchItem[] = [
   {
     id: 'playback-performance',
     category: 'playlist',
-    title: '全屏播放-性能优化',
+    title: '播放画面与动效',
     keywords: ['跳动歌词', '背景动画', '可视化', '性能']
   },
 
   // Music Source
+  {
+    id: 'music-fallback',
+    category: 'music',
+    title: '自动换源',
+    keywords: ['失败', '降级', '跨插件', '跨音源', '优先级', '自动下一首']
+  },
   {
     id: 'music-source',
     category: 'music',
@@ -149,6 +188,22 @@ export const searchItems: SearchItem[] = [
     title: '快捷键设置',
     description: '配置系统级全局快捷键',
     keywords: ['快捷键', 'key', 'shortcut']
+  },
+
+  // Network
+  {
+    id: 'network-proxy',
+    category: 'network',
+    title: '网络代理',
+    description: '配置应用网络请求是否使用系统代理或自定义代理',
+    keywords: ['代理', 'proxy', '网络', 'socks5', 'http', '系统代理', '直连', '封面']
+  },
+  {
+    id: 'network-trust-ca',
+    category: 'network',
+    title: '信任系统证书',
+    description: '让插件与下载等 Node 侧请求信任 Windows 系统证书库（兼容抓包代理）',
+    keywords: ['证书', 'ca', 'tls', 'ssl', '抓包', 'reqable', 'charles', '代理']
   },
 
   // Plugins

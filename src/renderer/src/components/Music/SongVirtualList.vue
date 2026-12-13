@@ -107,6 +107,8 @@
             </div>
             <t-button
               class="square-btn"
+              aria-label="播放所选歌曲"
+              title="播放所选歌曲"
               theme="primary"
               size="small"
               :disabled="selectedCount === 0"
@@ -115,6 +117,15 @@
               <template #icon>
                 <span class="iconfont icon-bofang"></span>
               </template>
+            </t-button>
+            <t-button
+              class="action-btn"
+              theme="default"
+              size="small"
+              :disabled="selectedCount === 0"
+              @click="queueSongsNext(selectedSongs)"
+            >
+              下一首播放
             </t-button>
             <t-button
               v-if="enableDownload"
@@ -156,6 +167,7 @@
               size="small"
               variant="outline"
               :disabled="selectedCount === 0"
+              aria-label="移除所选歌曲"
               @click="removeSelected"
             >
               <template #icon><DeleteIcon /></template>
@@ -186,7 +198,7 @@
         <div class="virtual-scroll-content" :style="{ transform: `translateY(${offsetY}px)` }">
           <div
             v-for="(song, index) in visibleItems"
-            :key="`${song.source || ''}-${song.songmid}-${song.albumId || ''}`"
+            :key="songKey(song)"
             v-observe-cover="song"
             class="song-item"
             @mouseenter="hoveredSong = song.id || song.songmid"
@@ -209,7 +221,7 @@
               <t-checkbox
                 v-if="isMultiSelect"
                 class="select-checkbox always-show"
-                :checked="selectedSet.has(song.songmid)"
+                :checked="selectedSet.has(songKey(song))"
                 @change="
                   (checked, ctx) => onRowCheckboxChange(checked as boolean, ctx as any, song)
                 "
@@ -315,10 +327,18 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, nextTick, toRaw, watch } from 'vue'
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { songKey } from '@common/musicItem'
+import { queueSongsNext } from '@renderer/utils/playlist/playlistManager'
+import { runTrackLike } from '@renderer/plugin/operations'
+import { favoriteChanged,applyTrackFavorite } from '@renderer/services/trackFavorites'
+import { getQualityDisplayName } from '@common/utils/quality'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import {
   DownloadIcon,
   PlayCircleIcon,
+  PlayCircleStrokeAddIcon,
+  CheckDoubleIcon,
   AddIcon,
   FolderIcon,
   DeleteIcon,
@@ -334,34 +354,18 @@ import { createMenuItem, createSeparator, calculateMenuPosition } from '../Conte
 import type { ContextMenuItem, ContextMenuPosition } from '../ContextMenu/types'
 import songListAPI from '@renderer/api/songList'
 import type { SongList } from '@common/types/songList'
-import { MessagePlugin } from 'tdesign-vue-next'
-import { cloudSongListAPI, type CloudSongList } from '@renderer/api/cloudSongList'
-import { syncLocalMetaWithCloudUpdate } from '@renderer/utils/playlist/cloudSyncHelper'
-import { mapSongsToCloud } from '@renderer/utils/playlist/cloudList'
-import { useAuthStore } from '@renderer/store'
+import { MessagePlugin } from '@renderer/plugin/notifications'
+import { loadWritablePlaylists } from '@renderer/services/writablePlaylists'
+import { openCommunityShare } from '@renderer/services/communityShareDraft'
+import { trackMenuCapabilities } from '@renderer/services/trackMenuCapabilities'
+import { LinkIcon, ChatBubbleIcon } from 'tdesign-icons-vue-next'
+import { changePlaylistTracks } from '@renderer/services/playlistTrackChanges'
 import { useSettingsStore } from '@renderer/store/Settings'
 import ShareSongDialog from '@renderer/components/Share/ShareSongDialog.vue'
 
 const settingsStore = useSettingsStore()
 
-interface Song {
-  id?: number
-  songmid: number
-  singer: string
-  name: string
-  albumName: string
-  albumId: number
-  source: string
-  interval: string | number
-  img: string
-  lrc: null | string
-  types: any[]
-  _types: Record<string, any>
-  typeUrl: Record<string, any>
-  bitrate?: number
-  sampleRate?: number
-  path?: string
-}
+type Song = import('@common/musicItem').MusicItem
 
 interface Props {
   songs: Song[]
@@ -409,6 +413,7 @@ const emit = defineEmits([
   'removeFromLocalPlaylist',
   'removeBatch',
   'exitMultiSelect',
+  'enterMultiSelect',
   'addToSongListBatch',
   'extraMenuClick',
   'moveToPosition'
@@ -645,7 +650,7 @@ async function ensureCover(song: Song) {
   if (!props.coverLoader) return
   if ((song as any).img) return
 
-  const id = (song as any).songmid
+  const id = songKey(song)
   if (coverControllers.has(id)) return // 已经在加载中
 
   const ctrl = new AbortController()
@@ -667,7 +672,7 @@ async function ensureCover(song: Song) {
 }
 
 function abortCover(song: Song) {
-  const id = (song as any).songmid
+  const id = songKey(song)
   const ctrl = coverControllers.get(id)
   if (ctrl) {
     ctrl.abort()
@@ -801,26 +806,6 @@ const formatDuration = (duration: string | number) => {
   return `${minutes}:${remainingSeconds.toString().padStart(2, '0')}`
 }
 
-// 获取音质显示名称
-const qualityMap: Record<string, string> = {
-  '128k': '标准',
-  '192k': '高品',
-  '320k': '超高',
-  flac: '无损',
-  flac24bit: '超高解析',
-  hires: 'Hi-Res',
-  atmos: '全景',
-  atmos_plus: '全景Plus',
-  master: '母带'
-}
-
-const getQualityDisplayName = (quality: any) => {
-  if (typeof quality === 'object' && quality.type) {
-    return qualityMap[quality.type] || quality.type
-  }
-  return qualityMap[quality] || quality || ''
-}
-
 const getLocalQualityLabel = (song: Song) => {
   if (song.source !== 'local') return ''
   if (song.sampleRate && song.sampleRate > 48000) return 'Hi-Res'
@@ -846,10 +831,10 @@ const onScroll = (event: Event) => {
 
 // 多选相关
 const isMultiSelect = computed(() => props.multiSelect)
-const selectedSet = ref<Set<number>>(new Set())
+const selectedSet = ref<Set<string>>(new Set())
 const selectedSongs = computed(() => {
   const set = selectedSet.value
-  return props.songs.filter((s) => set.has(s.songmid))
+  return sortedSongs.value.filter((s) => set.has(songKey(s)))
 })
 const selectedCount = computed(() => selectedSongs.value.length)
 const selectedNonLocalSongs = computed(() =>
@@ -857,7 +842,7 @@ const selectedNonLocalSongs = computed(() =>
 )
 const selectedNonLocalCount = computed(() => selectedNonLocalSongs.value.length)
 const toggleSelect = (song: Song) => {
-  const id = song.songmid
+  const id = songKey(song)
   if (selectedSet.value.has(id)) {
     selectedSet.value.delete(id)
   } else {
@@ -870,7 +855,7 @@ const onRowCheckboxChange = (checked: boolean, context: { e?: Event } | undefine
       context.e.stopPropagation()
     }
   } catch {}
-  const id = song.songmid
+  const id = songKey(song)
   if (checked) {
     selectedSet.value.add(id)
   } else {
@@ -884,7 +869,7 @@ const toggleSelectAll = () => {
   if (isAllSelected.value) {
     selectedSet.value.clear()
   } else {
-    const all = new Set<number>(props.songs.map((s) => s.songmid))
+    const all = new Set<string>(props.songs.map(songKey))
     selectedSet.value = all
   }
 }
@@ -905,8 +890,6 @@ const removeSelected = () => {
   const list = selectedSongs.value
   if (list.length === 0) return
   emit('removeBatch', list)
-  const removeIds = new Set(list.map((s) => s.songmid))
-  selectedSet.value = new Set([...selectedSet.value].filter((id) => !removeIds.has(id)))
 }
 const addSelectedToSongList = (playlist: SongList) => {
   const list = selectedSongs.value
@@ -924,6 +907,26 @@ const contextMenuItems = computed((): ContextMenuItem[] => {
           handlePlay(contextMenuSong.value)
         }
       }
+    }),
+    createMenuItem('playNext', '下一首播放', {
+      icon: PlayCircleStrokeAddIcon,
+      onClick: () => {
+        const song = contextMenuSong.value
+        if (!song) return
+        const batch = isMultiSelect.value && selectedSet.value.has(songKey(song))
+        void queueSongsNext(batch ? selectedSongs.value : [song])
+      }
+    }),
+    ...(!isMultiSelect.value ? [createMenuItem('multiSelect', '多选', {
+      icon: CheckDoubleIcon,
+      onClick: () => {
+        if (contextMenuSong.value) selectedSet.value.add(songKey(contextMenuSong.value))
+        emit('enterMultiSelect')
+      }
+    })] : []),
+    createMenuItem('trackLike', contextMenuSong.value && isLiked(contextMenuSong.value) ? '取消喜欢' : '加入我的喜欢', {
+      icon: HeartIcon,
+      onClick: () => { if (contextMenuSong.value) void onToggleLike(contextMenuSong.value) }
     }),
     createMenuItem('addToPlaylist', '添加到播放列表', {
       icon: AddIcon,
@@ -965,19 +968,22 @@ const contextMenuItems = computed((): ContextMenuItem[] => {
       })
     )
   }
-  // 分享（非本地歌曲才能分享）
-  if (contextMenuSong.value?.source !== 'local') {
-    baseItems.push(
-      createMenuItem('share', '分享', {
-        icon: ShareIcon,
-        onClick: (_item: ContextMenuItem, _event: MouseEvent) => {
-          if (contextMenuSong.value) {
-            shareTargetSong.value = contextMenuSong.value
-            shareDialogVisible.value = true
-          }
+  const shareSong = contextMenuSong.value
+  if (shareSong) {
+    const children = [createMenuItem('share-community', '分享到社区', {
+      icon: ChatBubbleIcon,
+      onClick: () => openCommunityShare({ type: 'song', song: shareSong })
+    })]
+    if (trackMenuCapabilities(shareSong).websiteShare) {
+      children.push(createMenuItem('share-website', '分享到社交软件', {
+        icon: LinkIcon,
+        onClick: () => {
+          shareTargetSong.value = shareSong
+          shareDialogVisible.value = true
         }
-      })
-    )
+      }))
+    }
+    baseItems.push(createMenuItem('share', '分享', { icon: ShareIcon, children }))
   }
   // 如果是本地歌单，添加"移出本地歌单"选项
   if (props.isLocalPlaylist) {
@@ -1052,69 +1058,9 @@ const closeContextMenu = () => {
   contextMenuSong.value = null
 }
 
-// 加载歌单列表
 const loadPlaylists = async () => {
-  const AuthStore = useAuthStore()
   try {
-    async function getCloudSongList() {
-      if (!AuthStore.isAuthenticated) return []
-      return await cloudSongListAPI.getUserSongLists().catch((err) => {
-        MessagePlugin.error(err.message || '获取云歌单失败')
-        return []
-      })
-    }
-    const [localRes, cloudRes] = await Promise.all([songListAPI.getAll(), getCloudSongList()])
-
-    const localLists = (localRes.success ? localRes.data : []) || []
-    const cloudLists: CloudSongList[] = Array.isArray(cloudRes) ? cloudRes : []
-
-    // Merge Logic
-    const mergedLists: SongList[] = []
-    const localMap = new Map<string, SongList>()
-
-    // 1. Process Local Lists
-    localLists.forEach((l) => {
-      // Ensure meta exists
-      if (!l.meta) l.meta = {}
-      localMap.set(l.id, l)
-      mergedLists.push(l)
-    })
-
-    // 2. Process Cloud Lists
-    cloudLists.forEach((c) => {
-      // Try to find matching local list
-      let match = localMap.get(c.localId)
-
-      if (!match) {
-        // Try reverse lookup
-        match = mergedLists.find((l) => l.meta && l.meta.cloudId === c.id)
-      }
-
-      if (match) {
-        // Mark as synced
-        match.meta.cloudId = c.id
-        match.meta.isSynced = true
-        match.meta.localUpdatedAt = c.updatedAt
-      } else {
-        // Cloud only list
-        mergedLists.push({
-          id: c.id,
-          name: c.name + '[云端]',
-          description: c.describe,
-          coverImgUrl: c.cover,
-          createTime: '',
-          updateTime: c.updatedAt,
-          source: 'local',
-          meta: {
-            isCloudOnly: true,
-            cloudId: c.id,
-            localUpdatedAt: c.updatedAt
-          }
-        })
-      }
-    })
-
-    playlists.value = mergedLists
+    playlists.value = await loadWritablePlaylists()
   } catch (error) {
     console.error('加载歌单失败:', error)
   }
@@ -1127,7 +1073,7 @@ const contrastTextColor = 'var(--song-list-btn-color)'
 
 const loadFavorites = async () => {
   try {
-    const favIdRes = await (window as any).api?.songList?.getFavoritesId?.()
+    const favIdRes = await (desktopBridge as any).api?.songList?.getFavoritesId?.()
     const id: string | null = (favIdRes && favIdRes.data) || null
     favoritesId.value = id
     if (!id) {
@@ -1142,7 +1088,7 @@ const loadFavorites = async () => {
     }
     const songsRes = await songListAPI.getSongs(id)
     if (songsRes.success && Array.isArray(songsRes.data)) {
-      likedSet.value = new Set(songsRes.data.map((s: any) => s.songmid))
+      likedSet.value = new Set(songsRes.data.map(songKey))
     }
   } catch (e) {
     console.error('加载“我的喜欢”失败:', e)
@@ -1154,104 +1100,24 @@ const handlePlaylistUpdated = async () => {
   await loadFavorites()
 }
 
-const isLiked = (song: Song) => likedSet.value.has(song.songmid)
+const isLiked = (song: Song) => likedSet.value.has(songKey(song))
 
-const ensureFavoritesId = async (): Promise<string | null> => {
-  if (favoritesId.value) {
-    const existsRes = await songListAPI.exists(favoritesId.value)
-    if (existsRes.success && existsRes.data) return favoritesId.value
-    favoritesId.value = null
-  }
-  const searchRes = await songListAPI.search('我的喜欢', 'local')
-  if (searchRes.success && Array.isArray(searchRes.data)) {
-    const exact = searchRes.data.find((pl) => pl.name === '我的喜欢' && pl.source === 'local')
-    if (exact?.id) {
-      favoritesId.value = exact.id
-      await (window as any).api?.songList?.setFavoritesId?.(favoritesId.value)
-      return favoritesId.value
-    }
-  }
-  const createRes = await songListAPI.create('我的喜欢', '', 'local')
-  if (!createRes.success || !createRes.data?.id) {
-    MessagePlugin.error(createRes.error || '创建“我的喜欢”失败')
-    return null
-  }
-  favoritesId.value = createRes.data.id
-  await (window as any).api?.songList?.setFavoritesId?.(favoritesId.value)
-  return favoritesId.value
+const onFavoriteChanged = (event:Event) => {
+  const {id,identity,liked}=(event as CustomEvent).detail
+  favoritesId.value=id
+  if (liked) likedSet.value.add(identity)
+  else likedSet.value.delete(identity)
 }
-
-const onToggleLike = async (song: Song) => {
-  try {
-    const id = await ensureFavoritesId()
-    if (!id) return
-    if (isLiked(song)) {
-      const removeRes = await songListAPI.removeSong(id, song.songmid)
-      if (removeRes.success && removeRes.data) {
-        likedSet.value.delete(song.songmid)
-        // MessagePlugin.success('已取消喜欢')
-      } else {
-        MessagePlugin.error(removeRes.error || '取消喜欢失败')
-      }
-    } else {
-      const addRes = await songListAPI.addSongs(id, [toRaw(song) as any])
-      if (addRes.success) {
-        likedSet.value.add(song.songmid)
-        // MessagePlugin.success('已添加到“我的喜欢”')
-      } else {
-        MessagePlugin.error(addRes.error || '添加到“我的喜欢”失败')
-      }
-    }
-  } catch (e: any) {
-    console.error('切换喜欢失败:', e)
-    MessagePlugin.error(e?.message || '操作失败，请稍后重试')
-  }
+onMounted(()=>favoriteChanged.addEventListener('change',onFavoriteChanged))
+onUnmounted(()=>favoriteChanged.removeEventListener('change',onFavoriteChanged))
+const onToggleLike = async (song:Song) => {
+  try {await runTrackLike(song,!isLiked(song),'song-list',props.songs,applyTrackFavorite)}
+  catch(error) {MessagePlugin.error(error instanceof Error?error.message:'操作失败，请稍后重试')}
 }
 
 // 添加歌曲到歌单
-const handleAddToSongList = async (song: Song, playlist: SongList) => {
-  try {
-    const cloudSong = mapSongsToCloud([song])[0]
-
-    // Cloud Only Playlist
-    if (playlist.meta?.isCloudOnly && playlist.meta?.cloudId) {
-      await cloudSongListAPI.addSongsToList(playlist.meta.cloudId, [cloudSong])
-      MessagePlugin.success(`已将"${song.name}"添加到云端歌单"${playlist.name}"`)
-      return
-    }
-
-    // Local / Synced Playlist
-    const result = await songListAPI.addSongs(playlist.id, [toRaw(song) as any])
-    if (result.success) {
-      MessagePlugin.success(`已将"${song.name}"添加到歌单"${playlist.name}"`)
-
-      // 如果是已同步的本地歌单，尝试同步到云端
-      if (playlist.meta?.cloudId && playlist.meta?.isSynced) {
-        try {
-          const res = await cloudSongListAPI.addSongsToList(playlist.meta.cloudId, [cloudSong])
-          if (res && res.updatedAt) {
-            // Update local meta with new localUpdatedAt
-            const newMeta = await syncLocalMetaWithCloudUpdate(
-              playlist.id,
-              playlist.meta,
-              res.updatedAt
-            )
-            // Update in-memory playlist object to reflect change immediately
-            playlist.meta = { ...playlist.meta, ...newMeta, localUpdatedAt: res.updatedAt }
-          }
-        } catch (e: any) {
-          console.error('同步添加到云端失败:', e)
-          MessagePlugin.warning('本地添加成功，但同步云端失败: ' + (e.message || '未知错误'))
-        }
-      }
-    } else {
-      MessagePlugin.error(result.error || '添加到歌单失败')
-    }
-  } catch (error: any) {
-    console.error('添加到歌单失败:', error)
-    MessagePlugin.error('添加到歌单失败: ' + (error.message || '未知错误'))
-  }
-}
+const handleAddToSongList = (song: Song, playlist: SongList) =>
+  changePlaylistTracks('playlist.addTracks', playlist, [song], !!playlist.meta?.isCloudOnly)
 
 onMounted(async () => {
   // 组件挂载后触发一次重新计算
@@ -1290,15 +1156,17 @@ watch(
 watch(
   () => props.songs,
   (newSongs) => {
-    const ids = new Set(newSongs.map((s) => s.songmid))
+    const ids = new Set(newSongs.map(songKey))
     selectedSet.value = new Set([...selectedSet.value].filter((id) => ids.has(id)))
   }
 )
 
 const scrollToSong = (songmid: string | number, source: string) => {
   if (!scrollContainer.value) return
-  const index = sortedSongs.value.findIndex(
-    (s) => String(s.songmid) === String(songmid) && s.source === source
+  const index = sortedSongs.value.findIndex((s) =>
+    String(songmid).startsWith('ceru-song:')
+      ? songKey(s) === songmid
+      : String(s.songmid) === String(songmid) && s.source === source
   )
   if (index === -1) return
   const targetScrollTop = index * itemHeight
@@ -1310,6 +1178,7 @@ const scrollToSong = (songmid: string | number, source: string) => {
 
 defineExpose({
   scrollToSong,
+  scrollContainer,
   sortedSongs,
   sortType,
   resetSort: () => {
@@ -1339,8 +1208,11 @@ defineExpose({
   display: flex;
   align-items: center;
   justify-content: space-between;
-  /* padding: 0 10px; */
-  height: 48px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  height: auto;
+  min-height: 48px;
+  padding-block: 6px;
   box-sizing: border-box;
 }
 .multi-left,
@@ -1350,6 +1222,15 @@ defineExpose({
   align-items: center;
   gap: 10px;
 }
+.multi-left {
+  flex-wrap: wrap;
+}
+
+.multi-right {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
 .select-all {
   display: inline-flex;
   align-items: center;

@@ -1,12 +1,5 @@
 <template>
   <div class="audio-output-settings" :class="{ 'embedded-mode': embedded }">
-    <div class="setting-item">
-      <div class="item-info">
-        <div class="item-title">设备改变时暂停播放</div>
-        <div class="item-desc">当音频输出设备改变时自动暂停音乐播放</div>
-      </div>
-      <t-switch v-model="store.pauseOnDeviceChange" />
-    </div>
     <component
       :is="embedded ? 'div' : 't-card'"
       :bordered="!embedded"
@@ -29,7 +22,7 @@
 
       <div class="device-list">
         <t-radio-group
-          v-model="store.currentDeviceId"
+          :value="store.currentDeviceId"
           class="device-radio-group"
           @change="handleDeviceChange"
         >
@@ -77,14 +70,14 @@
             variant="text"
             shape="circle"
             :loading="dlnaStore.isSearching"
-            @click="dlnaStore.startSearch"
+            @click="scanDlna"
           >
             <template #icon><RefreshIcon /></template>
           </t-button>
         </div>
         <div class="device-list dlna-device-list">
           <t-radio-group
-            v-model="dlnaStore.currentDevice"
+            :value="dlnaStore.currentDevice?.location"
             class="device-radio-group"
             @change="handleDlnaDeviceChange"
           >
@@ -94,7 +87,7 @@
               class="device-item"
               :class="{ active: dlnaStore.currentDevice?.usn === device.usn }"
             >
-              <t-radio :value="device" class="device-radio">
+              <t-radio :value="device.location" class="device-radio">
                 <div class="device-info">
                   <span class="device-name">{{ device.name }}</span>
                   <span class="device-address">{{ device.address }}</span>
@@ -179,9 +172,7 @@ import {
 } from 'tdesign-icons-vue-next'
 import { useAudioOutputStore } from '@renderer/store/audioOutput'
 import { useDlnaStore } from '@renderer/store/dlna'
-import { ControlAudioStore } from '@renderer/store/ControlAudio'
-import { useGlobalPlayStatusStore } from '@renderer/store/GlobalPlayStatus'
-import { MessagePlugin } from 'tdesign-vue-next'
+import { MessagePlugin } from '@renderer/plugin/notifications'
 
 defineProps<{
   embedded?: boolean
@@ -189,37 +180,35 @@ defineProps<{
 
 const store = useAudioOutputStore()
 const dlnaStore = useDlnaStore()
-const controlAudio = ControlAudioStore()
-const globalPlayStatus = useGlobalPlayStatusStore()
+
 
 const handleRefresh = () => {
   store.scanDevices()
 }
 
-const handleDeviceChange = (val: any) => {
-  store.setDevice(val)
+const notifyError = (error: Error) => MessagePlugin.error(error.message)
+const scanDlna = () => dlnaStore.startSearch().catch(notifyError)
+const handleDeviceChange = async (id: unknown) => {
+  if (typeof id !== 'string') return
+  try {
+    if (dlnaStore.currentDevice) await dlnaStore.disconnect(dlnaStore.currentDevice.location)
+    await store.setDevice(id)
+  } catch (error) { notifyError(error as Error) }
 }
 
-const handleDlnaDeviceChange = (val: any) => {
-  if (val) {
-    MessagePlugin.success(`已连接投屏设备: ${val.name}`)
-
-    if (controlAudio.Audio?.url) {
-      const url = controlAudio.Audio.url
-      const title = globalPlayStatus.player?.songInfo?.name || 'CeruMusic'
-      dlnaStore.play(url, title).then(() => {
-        if (controlAudio.Audio.isPlay) {
-          dlnaStore.resume()
-        }
-      })
-    }
-  }
+const handleDlnaDeviceChange = (location: unknown) => {
+  const device = dlnaStore.devices.find(item => item.location === location)
+  if (device) void dlnaStore.select(device).then(() => {
+    MessagePlugin.success('已连接投屏设备：' + device.name)
+  }).catch(notifyError)
 }
 
-const stopDlna = () => {
-  dlnaStore.stop()
-  dlnaStore.currentDevice = null
-  MessagePlugin.success('已断开投屏设备')
+const stopDlna = async () => {
+  const device = dlnaStore.currentDevice
+  if (!device) return
+  try {
+    if (await dlnaStore.disconnect(device.location)) MessagePlugin.success('已断开投屏设备')
+  } catch (error) { notifyError(error as Error) }
 }
 
 // Keyboard shortcut listener
@@ -249,29 +238,6 @@ onUnmounted(() => {
 <style scoped>
 .audio-output-settings {
   padding: 0;
-}
-
-.setting-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 12px 0;
-  margin-bottom: 16px;
-  border-bottom: 1px solid var(--td-component-border);
-}
-
-.item-info {
-  flex: 1;
-}
-
-.item-title {
-  font-weight: 500;
-  margin-bottom: 4px;
-}
-
-.item-desc {
-  font-size: 12px;
-  color: var(--td-text-color-secondary);
 }
 
 .output-card {

@@ -1,12 +1,15 @@
+import { fallbackPreferences, type FallbackPreferences } from '@renderer/utils/audio/fallbackPreferences'
+import { desktopBridge } from '@renderer/services/desktopBridge'
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
+import type { LyricFileOptions, LyricFormatPreference } from '@common/lyricFormats'
 
-export interface TagWriteOptions {
+export interface TagWriteOptions extends LyricFileOptions {
   basicInfo: boolean // 基础信息（标题、艺术家、专辑）
   cover: boolean // 封面
   lyrics: boolean // 普通歌词
   downloadLyrics: boolean // 单独下载歌词文件
-  lyricFormat: 'lrc' | 'word-by-word' // 歌词格式
+  lyricFormat: LyricFormatPreference
 }
 
 export interface GlobalBackgroundSettings {
@@ -15,10 +18,14 @@ export interface GlobalBackgroundSettings {
   url: string
   opacity: number // 0-1
   blur: number // px
+  sidebarBlur: number // 0-50px
+  sidebarOpacity: number // 0-1
+  sidebarColor: string // Empty follows the theme
   brightness: number // 0-2
 }
 
 export interface SettingsState {
+  playbackFallback?: FallbackPreferences
   showFloatBall: boolean
   autoCacheMusic?: boolean
   directories?: {
@@ -59,7 +66,9 @@ export const useSettingsStore = defineStore(
         cover: true,
         lyrics: true,
         downloadLyrics: false,
-        lyricFormat: 'word-by-word'
+        lyricFormat: 'enhanced-lrc',
+        lyricExtensionMode: 'auto',
+        lyricExtension: 'lrc'
       },
       autoUpdate: true,
       autoImportPlaylistOnOpen: false,
@@ -81,45 +90,66 @@ export const useSettingsStore = defineStore(
         url: '',
         opacity: 0.5,
         blur: 10,
+        sidebarBlur: 10,
+        sidebarOpacity: 0.2,
+        sidebarColor: '',
         brightness: 0.8
       }
     }
 
     // 从本地存储加载设置（与默认值深合并）
     const loadSettings = (): SettingsState => {
-      try {
-        const saved = localStorage.getItem('appSettings')
-        if (saved) {
-          const parsed = JSON.parse(saved) as SettingsState
-          return {
-            ...defaultSettings,
-            ...parsed,
-            tagWriteOptions: {
-              basicInfo:
-                parsed.tagWriteOptions?.basicInfo ??
-                (defaultSettings.tagWriteOptions as TagWriteOptions).basicInfo,
-              cover:
-                parsed.tagWriteOptions?.cover ??
-                (defaultSettings.tagWriteOptions as TagWriteOptions).cover,
-              lyrics:
-                parsed.tagWriteOptions?.lyrics ??
-                (defaultSettings.tagWriteOptions as TagWriteOptions).lyrics,
-              downloadLyrics:
-                parsed.tagWriteOptions?.downloadLyrics ??
-                (defaultSettings.tagWriteOptions as TagWriteOptions).downloadLyrics,
-              lyricFormat:
-                parsed.tagWriteOptions?.lyricFormat ??
-                (defaultSettings.tagWriteOptions as TagWriteOptions).lyricFormat
+      // appSettings is the canonical snapshot. Only use the old Pinia snapshot as a fallback.
+      for (const key of ['appSettings', 'settings']) {
+        try {
+          const saved = localStorage.getItem(key)
+          if (saved) {
+            const snapshot = JSON.parse(saved)
+            const parsed = key === 'settings' ? snapshot?.settings : snapshot
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+            return {
+              ...defaultSettings,
+              ...parsed,
+              playbackFallback: fallbackPreferences(parsed.playbackFallback),
+              globalBackground: {
+                ...defaultSettings.globalBackground,
+                ...parsed.globalBackground
+              },
+              tagWriteOptions: {
+                basicInfo:
+                  parsed.tagWriteOptions?.basicInfo ??
+                  (defaultSettings.tagWriteOptions as TagWriteOptions).basicInfo,
+                cover:
+                  parsed.tagWriteOptions?.cover ??
+                  (defaultSettings.tagWriteOptions as TagWriteOptions).cover,
+                lyrics:
+                  parsed.tagWriteOptions?.lyrics ??
+                  (defaultSettings.tagWriteOptions as TagWriteOptions).lyrics,
+                downloadLyrics:
+                  parsed.tagWriteOptions?.downloadLyrics ??
+                  (defaultSettings.tagWriteOptions as TagWriteOptions).downloadLyrics,
+                lyricFormat:
+                  parsed.tagWriteOptions?.lyricFormat ??
+                  (defaultSettings.tagWriteOptions as TagWriteOptions).lyricFormat,
+                lyricExtensionMode: parsed.tagWriteOptions?.lyricExtensionMode ?? 'auto',
+                lyricExtension: parsed.tagWriteOptions?.lyricExtension ?? 'lrc'
+              }
             }
           }
+        } catch (error) {
+          console.error(`加载设置失败 (${key}):`, error)
         }
-      } catch (error) {
-        console.error('加载设置失败:', error)
       }
       return { ...defaultSettings }
     }
 
     const settings = ref<SettingsState>(loadSettings())
+
+    // Persist direct mutations too, synchronously so quitting immediately cannot lose changes.
+    watch(settings, (value) => localStorage.setItem('appSettings', JSON.stringify(value)), {
+      deep: true,
+      flush: 'sync'
+    })
 
     // 保存设置到本地存储
     const saveSettings = () => {
@@ -171,6 +201,9 @@ export const useSettingsStore = defineStore(
           url: '',
           opacity: 0.5,
           blur: 10,
+          sidebarBlur: 10,
+          sidebarOpacity: 0.2,
+          sidebarColor: '',
           brightness: 0.8
         }
       }
@@ -180,15 +213,16 @@ export const useSettingsStore = defineStore(
           cover: true,
           lyrics: true,
           downloadLyrics: false,
-          lyricFormat: 'word-by-word'
+          lyricFormat: 'enhanced-lrc',
+          lyricExtensionMode: 'auto',
+          lyricExtension: 'lrc'
         }
       }
-      localStorage.setItem('appSettings', JSON.stringify(settings.value))
 
       // 把 closeToTray 同步到主进程，保险用（主进程 mainWindow.on('close') 会读取此值）
       if (typeof settings.value.closeToTray !== 'undefined') {
         try {
-          ;(window as any).api?.settings?.syncCloseToTray(settings.value.closeToTray)
+          ;(desktopBridge as any).api?.settings?.syncCloseToTray(settings.value.closeToTray)
         } catch {}
       }
     }
@@ -244,7 +278,7 @@ export const useSettingsStore = defineStore(
     }
   },
   {
-    // @ts-ignore
-    persist: true
+    // Do not hydrate again from the stale "settings" key after loadSettings().
+    persist: false
   }
 )

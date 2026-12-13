@@ -1,9 +1,15 @@
-import mitt from 'mitt'
-import { MessagePlugin } from 'tdesign-vue-next'
+import type { PlaybackAttemptResult, PlaybackTarget } from '@common/playbackAttempt'
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { normalizeMusicItem, sameSong, restoredSong } from '@common/musicItem'
+import mitt, { type Emitter } from 'mitt'
+import { MessagePlugin } from '@renderer/plugin/notifications'
 import type { SongList } from '@renderer/types/audio'
 import { LocalUserDetailStore } from '@renderer/store/LocalUserDetail'
 import { useSettingsStore } from '@renderer/store/Settings'
 import { calculateBestQuality } from '@common/utils/quality'
+import { pluginQualityOrder } from '@renderer/utils/pluginQuality'
+import { isLtInRoom } from '@renderer/utils/listenTogether/state'
+import { runQueue } from '@renderer/plugin/operations'
 
 /**
  * 一起听场景下的"member 点歌"分流 —— addToPlaylistAndPlay/End/replacePlaylist
@@ -108,31 +114,34 @@ type PlaylistEvents = {
   replacePlaylist: SongList[]
 }
 
-// 创建全局事件总线
-const emitter = mitt<PlaylistEvents>()
-
-// 将事件总线挂载到全局
-;(window as any).musicEmitter = emitter
-const qualityMap: Record<string, string> = {
-  '128k': '标准音质',
-  '192k': '高品音质',
-  '320k': '超高品质',
-  flac: '无损音质',
-  flac24bit: '超高解析',
-  hires: '高清臻音',
-  atmos: '全景环绕',
-  master: '超清母带'
+// 热更新时复用同一总线，避免页面发往新总线、播放器仍监听旧总线。
+const playlistWindow = window as Window & { musicEmitter?: Emitter<PlaylistEvents> }
+const emitter = (playlistWindow.musicEmitter ??= mitt<PlaylistEvents>())
+let detachPlaylistListeners: (() => void) | undefined = import.meta.hot?.data
+  .detachPlaylistListeners
+if (import.meta.hot) {
+  import.meta.hot.dispose((data) => {
+    data.detachPlaylistListeners = detachPlaylistListeners
+  })
 }
+
 /**
  * 获取歌曲真实播放URL
  * @param song 歌曲对象
  * @returns 真实播放URL
  */
-export async function getSongRealUrl(song: SongList): Promise<string> {
+export type PlaybackResolution = {
+  target?: PlaybackTarget
+  blockedPluginIds?: string[]
+  skipCachedAudio?: boolean
+  report: (result: PlaybackAttemptResult) => void
+}
+
+export async function getSongRealUrl(song: SongList, playback?: PlaybackResolution): Promise<string> {
   try {
     if ((song as any).source === 'local') {
       const id = (song as any).songmid
-      const url = await (window as any).api.localMusic.getUrlById(id)
+      const url = await (desktopBridge as any).api.localMusic.getUrlById(id)
       if (typeof url === 'object' && url?.error) throw new Error(url.error)
       if (typeof url === 'string') return url
       throw new Error('本地歌曲URL获取失败')
@@ -142,33 +151,46 @@ export async function getSongRealUrl(song: SongList): Promise<string> {
       return (song as any).url
     }
     const LocalUserDetail = LocalUserDetailStore()
-    let quality =
+    const preferredQuality =
       (LocalUserDetail.userInfo.sourceQualityMap || {})[(song as any).source] ||
-      (LocalUserDetail.userSource.quality as string)
+      LocalUserDetail.userSource.quality || ''
     // 读取设置：是否启用缓存
     const settingsStore = useSettingsStore()
     const isCache = settingsStore.settings.autoCacheMusic ?? true
 
-    quality = calculateBestQuality(song.types, quality) || '128k'
+    const order = pluginQualityOrder(song.source)
+    const quality = playback?.target?.quality ??
+      (calculateBestQuality(song.types, preferredQuality, order) || order.at(-1) || preferredQuality)
 
-    console.log(`使用音质: ${quality} - ${qualityMap[quality]}`)
-    if (!LocalUserDetail.userSource.pluginId) throw new Error('插件都不配就想播放，想的倒挺美呢')
-    const urlData = await window.api.music.requestSdk('getMusicUrl', {
-      pluginId: LocalUserDetail.userSource.pluginId,
+    const args = {
+      pluginId: song.pluginResource?.pluginId || LocalUserDetail.userSource.pluginId,
       source: song.source,
-      songInfo: song as any,
+      songInfo: song,
       quality,
-      isCache
-    })
+      isCache,
+      qualityOrder: order
+    }
+    if (playback) {
+      const result: PlaybackAttemptResult = await desktopBridge.api.music.requestSdk('getPlaybackAttempt', {
+        ...args,
+        ownerId: playback.target?.pluginId,
+        blockedPluginIds: playback.blockedPluginIds,
+        skipCachedAudio: playback.skipCachedAudio,
+        preferredQuality: playback.target ? undefined : preferredQuality
+      })
+      playback.report(result)
+      if (result.url) return result.url
+      throw new Error(result.error ?? '未能解析播放地址')
+    }
 
-    // message.success(`使用音质: ${quality} - ${qualityMap[quality]}`)
+    const urlData = await desktopBridge.api.music.requestSdk('getPlaybackUrl', args)
     if (typeof urlData === 'object' && urlData.error) {
       throw new Error(urlData.error)
     } else {
       return urlData as string
     }
   } catch (error: any) {
-    console.error('获取歌曲URL失败,换个插件看看吧:', error)
+    if (!playback) console.error('获取歌曲URL失败,换个插件看看吧:', error)
     throw new Error('获取歌曲播放链接失败' + error.message)
   }
 }
@@ -197,26 +219,27 @@ export async function addToPlaylistAndPlay(
   /* 一起听 host/admin:先 ctl:queue-add 让 server 增量入队,广播 QUEUE_UPDATE 同步给
    * 所有成员;不阻塞后续 playSong 切歌流程(切歌走 ctl:change-song 单独的命令)。 */
   void tryAddToQueueAsHost(song)
-  if (!localUserStore.userSource.pluginId && song.source !== 'local' && !(song as any).url) {
+  if (
+    !localUserStore.userSource.pluginId &&
+    !song.pluginResource?.pluginId &&
+    song.source !== 'local' &&
+    !(song as any).url
+  ) {
     MessagePlugin.error(PluginErrorMsgs[Math.floor(Math.random() * PluginErrorMsgs.length)])
     return
   }
   try {
     // 获取当前正在播放的歌曲索引
-    const currentId = localUserStore.userInfo?.lastPlaySongId
-    const currentIndex =
-      currentId !== undefined && currentId !== null
-        ? localUserStore.list.findIndex((item: SongList) => item.songmid === currentId)
-        : -1
+    song = normalizeMusicItem(song)
+    const current = restoredSong(localUserStore.list, localUserStore.userInfo)
 
     // 如果目标歌曲已在列表中，先移除以避免重复
-    const existingIndex = localUserStore.list.findIndex(
-      (item: SongList) => item.songmid === song.songmid
-    )
+    const existingIndex = localUserStore.list.findIndex((item: SongList) => sameSong(item, song))
     if (existingIndex !== -1) {
       localUserStore.list.splice(existingIndex, 1)
     }
 
+    const currentIndex = localUserStore.list.findIndex((item: SongList) => sameSong(item, current))
     if (currentIndex !== -1) {
       // 正在播放：插入到当前歌曲的下一首
       localUserStore.list.splice(currentIndex + 1, 0, song)
@@ -247,15 +270,40 @@ export async function addToPlaylistAndPlay(
  * @param localUserStore LocalUserDetail store实例
  */
 export async function addToPlaylistEnd(song: SongList, localUserStore: any) {
+  return runQueue([song],'end',localUserStore.list,undefined,async (songs,position)=>{
+    const ordered = position==='next' ? [...songs].reverse() : songs
+    for (const selected of ordered) await addSelectedToPlaylist(selected,localUserStore,position)
+  })
+}
+export async function queueSongsNext(songs: SongList[]) {
+  const store = LocalUserDetailStore()
+  await runQueue(songs, 'next', store.list, undefined, async (selected, position) => {
+    if (isLtInRoom()) {
+      await MessagePlugin.info('一起听房间中请使用点歌或添加到播放列表')
+      return
+    }
+    if (position === 'end') {
+      for (const song of selected) store.addSong(song)
+      await MessagePlugin.success('已添加到播放列表')
+      return
+    }
+    const count = store.queueNext(selected)
+    if (count) {
+      await MessagePlugin.success(count === 1 ? '已设为下一首播放' : `已安排 ${count} 首歌曲接下来播放`)
+    } else if (selected.length) {
+      await MessagePlugin.info('这首歌已是当前曲目')
+    }
+  })
+}
+
+async function addSelectedToPlaylist(song: SongList, localUserStore: any, position:'next'|'end') {
   /* 一起听 member:走点歌审核,不修改本地 list */
   if (await tryRequestSongAsMember(song)) return
   /* 一起听 host/admin:增量入队 server queue,member 通过 QUEUE_UPDATE 看到 */
   void tryAddToQueueAsHost(song)
   try {
     // 检查歌曲是否已在播放列表中
-    const existingIndex = localUserStore.list.findIndex(
-      (item: SongList) => item.songmid === song.songmid
-    )
+    const existingIndex = localUserStore.list.findIndex((item: SongList) => sameSong(item, song))
 
     if (existingIndex !== -1) {
       await MessagePlugin.warning('歌曲已在播放列表中')
@@ -263,7 +311,11 @@ export async function addToPlaylistEnd(song: SongList, localUserStore: any) {
     }
 
     // 使用store的方法添加歌曲
-    localUserStore.addSong(song)
+    if (position==='next') {
+      const current = restoredSong(localUserStore.list,localUserStore.userInfo)
+      const index=localUserStore.list.findIndex((item:SongList)=>sameSong(item,current))
+      localUserStore.list.splice(index+1,0,normalizeMusicItem(song))
+    } else localUserStore.addSong(song)
 
     await MessagePlugin.success('已添加到播放列表')
   } catch (error) {
@@ -352,29 +404,32 @@ export function initPlaylistEventListeners(
   localUserStore: any,
   playSongCallback: (song: SongList) => Promise<void>
 ) {
-  // 监听添加到播放列表并播放的事件
-  emitter.on('addToPlaylistAndPlay', async (song: SongList) => {
+  destroyPlaylistEventListeners()
+  const onPlay = async (song: SongList) => {
     await addToPlaylistAndPlay(song, localUserStore, playSongCallback)
-  })
-
-  // 监听添加到播放列表末尾的事件
-  emitter.on('addToPlaylistEnd', async (song: SongList) => {
+  }
+  const onAdd = async (song: SongList) => {
     await addToPlaylistEnd(song, localUserStore)
-  })
-
-  // 监听替换播放列表的事件
-  emitter.on('replacePlaylist', async (songs: SongList[]) => {
+  }
+  const onReplace = async (songs: SongList[]) => {
     await replacePlaylist(songs, localUserStore, playSongCallback)
-  })
+  }
+  emitter.on('addToPlaylistAndPlay', onPlay)
+  emitter.on('addToPlaylistEnd', onAdd)
+  emitter.on('replacePlaylist', onReplace)
+  detachPlaylistListeners = () => {
+    emitter.off('addToPlaylistAndPlay', onPlay)
+    emitter.off('addToPlaylistEnd', onAdd)
+    emitter.off('replacePlaylist', onReplace)
+  }
 }
 
 /**
  * 清理播放列表事件监听器
  */
 export function destroyPlaylistEventListeners() {
-  emitter.off('addToPlaylistAndPlay')
-  emitter.off('addToPlaylistEnd')
-  emitter.off('replacePlaylist')
+  detachPlaylistListeners?.()
+  detachPlaylistListeners = undefined
 }
 
 /**

@@ -1,7 +1,10 @@
-import { NotifyPlugin, MessagePlugin, DialogPlugin } from 'tdesign-vue-next'
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { DialogPlugin } from 'tdesign-vue-next'
+import { MessagePlugin, NotifyPlugin } from '@renderer/plugin/notifications'
 import { LocalUserDetailStore } from '@renderer/store/LocalUserDetail'
 import { useSettingsStore } from '@renderer/store/Settings'
 import { toRaw, h } from 'vue'
+import { pluginQualityOrder } from '@renderer/utils/pluginQuality'
 import {
   getQualityDisplayName,
   buildQualityFormats,
@@ -40,10 +43,11 @@ export function createQualityDialog(
 
     // 获取歌曲支持的音质列表
     const availableQualities = buildQualityFormats(types)
-    const qualityOptions = [...availableQualities]
+    const order = Array.isArray(songInfoOrTypes) ? availableQualities.map(item => item.type) : pluginQualityOrder(songInfoOrTypes.source)
+    const qualityOptions = availableQualities.filter((item) => !order.length || order.includes(item.type))
 
     // 按音质优先级排序（高→低）
-    qualityOptions.sort((a, b) => compareQuality(a.type, b.type))
+    qualityOptions.sort((a, b) => compareQuality(a.type, b.type, order))
 
     const dialog = DialogPlugin.confirm({
       header: title,
@@ -189,7 +193,7 @@ async function downloadSingleSong(songInfo: MusicItem): Promise<void> {
     let quality = selectedQuality as string
 
     // 检查选择的音质是否超出歌曲支持的最高音质
-    const calculatedQuality = calculateBestQuality(songInfo.types, quality)
+    const calculatedQuality = calculateBestQuality(songInfo.types, quality, pluginQualityOrder(songInfo.source))
     if (calculatedQuality && calculatedQuality !== quality) {
       quality = calculatedQuality
       MessagePlugin.warning(`所选音质不可用，已自动调整为: ${getQualityDisplayName(quality)}`)
@@ -206,7 +210,7 @@ async function downloadSingleSong(songInfo: MusicItem): Promise<void> {
     // 服务插件歌曲（如 navidrome）：自带 url，无需插件解析，使用 lazy 模式直接传 url
     const hasDirectUrl = !!(songInfo as any).url && typeof (songInfo as any).url === 'string'
 
-    const result = await window.api.music.requestSdk('downloadSingleSong', {
+    const result = await desktopBridge.api.music.requestSdk('downloadSingleSong', {
       pluginId: LocalUserDetail.userSource.pluginId?.toString() || '',
       source: songInfo.source,
       quality,

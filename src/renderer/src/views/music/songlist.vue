@@ -1,7 +1,19 @@
 <script lang="ts" setup>
-import { ref, onMounted, computed, toRaw, h, nextTick, type Component } from 'vue'
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { runPlaylistCreate, runPlaylistDelete, runPlaylistExport, runPlaylistImport } from '@renderer/plugin/operations'
+import { capturePlaylistDeletion, type DeleteScope } from '@renderer/services/playlistDeletion'
+import {
+  playlistImporters,
+  playlistImportMenus,
+  pluginImportRequest,
+  libraryRevision
+} from '@renderer/services/pluginState'
+import { toAppTrack } from '@common/pluginMusic'
+import PluginPlaylistSections from '@renderer/components/PluginPlaylistSections.vue'
+import { ref, onMounted, onBeforeUnmount, computed, toRaw, h, nextTick, watch, type Component } from 'vue'
 import { useRouter } from 'vue-router'
-import { MessagePlugin, DialogPlugin } from 'tdesign-vue-next'
+import { DialogPlugin } from 'tdesign-vue-next'
+import { MessagePlugin } from '@renderer/plugin/notifications'
 import { NIcon, NDropdown } from 'naive-ui'
 import {
   Edit2Icon,
@@ -14,7 +26,8 @@ import {
   FileExportIcon
 } from 'tdesign-icons-vue-next'
 import { createQualityDialog } from '@renderer/utils/audio/download'
-import { calculateBestQuality, QUALITY_ORDER } from '@common/utils/quality'
+import { calculateBestQuality } from '@common/utils/quality'
+import { pluginQualityOrder, batchQualityChoices } from '@renderer/utils/pluginQuality'
 import songListAPI from '@renderer/api/songList'
 import type { SongList, Songs } from '@common/types/songList'
 import defaultCover from '/default-cover.png'
@@ -37,9 +50,12 @@ import {
   handleUploadToCloudHelper,
   handleSyncToCloudHelper
 } from '@renderer/utils/playlist/cloudSyncHelper'
+import { openCommunityShare } from '@renderer/services/communityShareDraft'
+import { LinkIcon, ChatBubbleIcon } from 'tdesign-icons-vue-next'
 import SharePlaylistDialog from '@renderer/components/Share/SharePlaylistDialog.vue'
 import { useAuthStore } from '@renderer/store'
 
+import AccountCollections from '@renderer/components/AccountCollections.vue'
 const settingsStore = useSettingsStore()
 
 // 歌单列表
@@ -253,7 +269,7 @@ const loadPlaylists = async () => {
 
     // 读取“我的喜欢”ID并置顶与标记
     try {
-      const favRes = await (window as any).api?.songList?.getFavoritesId?.()
+      const favRes = await (desktopBridge as any).api?.songList?.getFavoritesId?.()
       favoritesId.value = (favRes && favRes.data) || null
       if (favoritesId.value) {
         const idx = playlists.value.findIndex((p) => p.id === favoritesId.value)
@@ -272,26 +288,31 @@ const loadPlaylists = async () => {
 }
 
 // 创建新歌单
+const creatingPlaylist = ref(false)
+let creationRevision = 0
+watch(showCreatePlaylistDialog,()=>{creationRevision++},{flush:'sync'})
+let pageActive = true
+onBeforeUnmount(()=>{pageActive=false;creationRevision++})
 const createPlaylist = async () => {
+  if (creatingPlaylist.value) return
   if (!newPlaylistForm.value.name.trim()) {
     MessagePlugin.warning('歌单名称不能为空')
     return
   }
 
-  try {
-    const result = await songListAPI.create(
-      newPlaylistForm.value.name,
-      newPlaylistForm.value.description,
-      'local'
-    )
+  const revision=++creationRevision, {name:requested,description}=newPlaylistForm.value
+  creatingPlaylist.value=true
+  const writePlaylist = async (name:string) => {
+    if (revision!==creationRevision || !showCreatePlaylistDialog.value || requested!==newPlaylistForm.value.name || description!==newPlaylistForm.value.description) return
+    const result = await songListAPI.create(name,description,'local')
 
     if (result.success) {
       MessagePlugin.success('歌单创建成功')
       showCreatePlaylistDialog.value = false
       const created = {
         id: result.data!.id,
-        name: newPlaylistForm.value.name,
-        description: newPlaylistForm.value.description,
+        name,
+        description,
         coverImgUrl: 'default-cover',
         createTime: new Date().toISOString(),
         updateTime: new Date().toISOString(),
@@ -302,13 +323,23 @@ const createPlaylist = async () => {
       newPlaylistForm.value = { name: '我的歌单', description: '这是我创建的歌单' }
       // 触发歌单更新事件
       window.dispatchEvent(new Event('playlist-updated'))
+      if (name!==requested) return async()=>{
+        const current=await songListAPI.getById(created.id)
+        if (!current.success || current.data?.name!==name) throw Error('歌单已更改，无法撤销这次改名')
+        const restored=await songListAPI.edit(created.id,{name:requested})
+        if (!restored.success) throw Error(restored.error || '恢复歌单名称失败')
+        updatePlaylistState(created.id,{name:requested})
+        window.dispatchEvent(new Event('playlist-updated'))
+      }
     } else {
       MessagePlugin.error(result.error || '创建歌单失败')
     }
-  } catch (error) {
+    return undefined
+  }
+  try {await runPlaylistCreate(requested,writePlaylist)} catch (error) {
     console.error('创建歌单失败:', error)
     MessagePlugin.error('创建歌单失败')
-  }
+  } finally {creatingPlaylist.value=false}
 }
 
 // 编辑歌单
@@ -395,51 +426,45 @@ const cancelPlaylistEdit = () => {
 }
 
 // 删除歌单
-const deletePlaylist = async (playlist: SongList) => {
-  const confirmDialog = DialogPlugin.confirm({
-    header: '确认删除',
-    body: `确定要删除歌单"${playlist.name}"吗？此操作不可撤销。`,
-    confirmBtn: '删除',
-    cancelBtn: '取消',
-    theme: 'danger',
-    onConfirm: async () => {
-      try {
-        let success = false
-        let errorMsg = ''
-
-        if (playlist.meta?.isCloudOnly) {
-          try {
-            await cloudSongListAPI.deleteUserSongList(playlist.id)
-            success = true
-          } catch (e) {
-            success = false
-            errorMsg = (e as Error).message
-          }
-        } else {
-          const result = await songListAPI.delete(playlist.id)
-          success = result.success
-          errorMsg = result.error || '删除歌单失败'
-        }
-
-        if (success) {
-          MessagePlugin.success('歌单删除成功')
-          removePlaylistState(playlist.id)
-          // 触发歌单更新事件
-          window.dispatchEvent(new Event('playlist-updated'))
-        } else {
-          MessagePlugin.error(errorMsg || '删除歌单失败')
-        }
-      } catch (error) {
-        console.error('删除歌单失败:', error)
-        MessagePlugin.error('删除歌单失败')
+const confirmPlaylistDelete = (playlist: SongList, scope: DeleteScope) => {
+  const { id, name } = playlist
+  const cloudOnly = !!playlist.meta?.isCloudOnly
+  const cloudId = cloudOnly ? id : playlist.meta?.cloudId
+  const target = capturePlaylistDeletion(playlist,scope)
+  const current = () => pageActive ? playlists.value.find(item => item.id === id) : undefined
+  const remove = async () => {
+    await target.apply(current,async localId=>{
+      const result = await songListAPI.delete(localId)
+      if (!result.success) throw Error(result.error || '删除本地歌单失败')
+    },remoteId=>cloudSongListAPI.deleteUserSongList(remoteId))
+    if (scope === 'cloud' && !cloudOnly) await loadPlaylists()
+    else removePlaylistState(id)
+    MessagePlugin.success('歌单删除成功')
+    window.dispatchEvent(new Event('playlist-updated'))
+  }
+  const open = (bypass: boolean) => {
+    if (!target.matches(current())) throw Error('歌单已更改，请重新确认删除')
+    const hint = scope === 'both' ? '本地和云端副本都将删除。' : scope === 'cloud' && !cloudOnly ? '本地副本将保留。' : scope === 'local' && cloudId ? '云端副本将保留。' : ''
+    let submitted = false
+    const dialog = DialogPlugin.confirm({
+      header: scope === 'cloud' ? '删除云端歌单' : '确认删除',
+      body: `确定要删除歌单“${name}”吗？${hint}此操作不可撤销。`,
+      confirmBtn: '删除', cancelBtn: '取消', theme: 'danger',
+      onCancel: () => dialog.destroy(),
+      onConfirm: async () => {
+        if (submitted) return
+        submitted = true
+        dialog.destroy()
+        try {
+          if (bypass) await remove()
+          else await runPlaylistDelete({id,name},scope,remove,async () => { open(true) })
+        } catch (error) { MessagePlugin.error(error instanceof Error ? error.message : '删除歌单失败') }
       }
-      confirmDialog.destroy()
-    },
-    onCancel: () => {
-      confirmDialog.destroy()
-    }
-  })
+    })
+  }
+  open(false)
 }
+const deletePlaylist = (playlist: SongList) => confirmPlaylistDelete(playlist,playlist.meta?.isCloudOnly ? 'cloud' : 'local')
 
 // 初始化路由
 const router = useRouter()
@@ -632,14 +657,73 @@ const importFromPlaylist = async () => {
 // 网络歌单导入对话框状态
 const showNetworkImportDialog = ref(false)
 const networkPlaylistUrl = ref('')
-const importPlatformType = ref('wy') // 默认选择网易云音乐
+const importPlatformType = ref('')
+const importOwner = ref('')
+const importDialogTitle = ref('导入歌单')
+const availableImporters = computed(() =>
+  playlistImporters.value.filter((item) => item.pluginId === importOwner.value)
+)
+const importMenuBusy = ref(false)
+const importAuth = useAuthStore()
+const visibleImportMenus = computed(() =>
+  playlistImportMenus.value.filter(
+    (item) =>
+      (!item.when?.loggedIn || importAuth.isAuthenticated) &&
+      (!item.when?.kinds?.length || item.when.kinds.includes('playlist'))
+  )
+)
+const selectedImporter = computed(() =>
+  availableImporters.value.find((item) => item.value === importPlatformType.value)
+)
+watch(availableImporters, (importers) => {
+  if (!importers.length) {
+    showNetworkImportDialog.value = false
+    importPlatformType.value = ''
+  } else if (!importers.some((item) => item.value === importPlatformType.value)) {
+    importPlatformType.value = importers[0].value
+  }
+})
+watch(
+  pluginImportRequest,
+  (request) => {
+    if (!request) return
+    const importers = playlistImporters.value.filter((item) => item.pluginId === request.pluginId)
+    const selected = request.importerId
+      ? importers.find((item) => item.id === request.importerId)
+      : importers[0]
+    if (!selected) {
+      pluginImportRequest.value = null
+      MessagePlugin.warning('该歌单导入功能已不可用，请先使用对应插件')
+      return
+    }
+    importOwner.value = request.pluginId
+    importDialogTitle.value = request.title || '导入歌单'
+    importPlatformType.value = selected.value
+    showImportDialog.value = false
+    networkPlaylistUrl.value = request.initialValue || ''
+    showNetworkImportDialog.value = true
+    pluginImportRequest.value = null
+  },
+  { immediate: true }
+)
+watch(libraryRevision, () => {
+  void loadPlaylists()
+})
 
-// 从网络歌单导入
-const importFromNetwork = () => {
+// 从网络歌单导入 / 插件自己的导入面板
+const openPluginImport = async (entry: { pluginId: string; id: string }) => {
+  if (importMenuBusy.value) return
+  importMenuBusy.value = true
+  // 菜单项背后的动作可能是宿主歌单导入弹窗（playlistImporters），也可能是插件自己的面板
+  // （菜单 action 直接开抽屉）。先关掉「选择导入方式」，否则会和后续界面叠在一起。
   showImportDialog.value = false
-  showNetworkImportDialog.value = true
-  networkPlaylistUrl.value = ''
-  importPlatformType.value = 'wy' // 重置为默认平台
+  try {
+    await desktopBridge.api.plugins.openPlaylistImportMenu(entry.pluginId, entry.id)
+  } catch (error) {
+    MessagePlugin.error(error instanceof Error ? error.message : '打开导入方式失败')
+  } finally {
+    importMenuBusy.value = false
+  }
 }
 
 // 确认网络歌单导入
@@ -657,428 +741,80 @@ const confirmNetworkImport = async () => {
 const cancelNetworkImport = () => {
   showNetworkImportDialog.value = false
   networkPlaylistUrl.value = ''
-  importPlatformType.value = 'wy'
+  importPlatformType.value = availableImporters.value[0]?.value || ''
 }
 
-// 为歌单歌曲获取封面图片
-const setPicForPlaylist = async (songs: any[], source: string) => {
-  // 筛选出需要获取封面的歌曲
-  const songsNeedPic = songs.filter((song) => !song.img)
-
-  if (songsNeedPic.length === 0) return
-
-  // 批量请求封面
-  const picPromises = songsNeedPic.map(async (song, index) => {
-    try {
-      const url = await window.api.music.requestSdk('getPic', {
-        source,
-        songInfo: toRaw(song)
-      })
-      return {
-        song,
-        url: typeof url !== 'object' ? url : ''
-      }
-    } catch (e) {
-      console.log('获取封面失败 index' + index, e)
-      return {
-        song,
-        url: ''
-      }
-    }
-  })
-
-  // 等待所有请求完成
-  const results = await Promise.all(picPromises)
-
-  // 更新歌曲封面
-  results.forEach((result) => {
-    result.song.img = result.url
-  })
-}
-
-// 处理网络歌单导入
+// Platform parsing, signatures and pagination are implemented by the selected plugin.
 const handleNetworkPlaylistImport = async (input: string) => {
+  const importer = availableImporters.value.find((item) => item.value === importPlatformType.value)
+  if (!importer) {
+    MessagePlugin.warning('请先使用提供歌单导入功能的插件')
+    return
+  }
+  const originalImporterId = importer.publicId
   try {
-    const load1 = MessagePlugin.loading('正在解析歌单链接...', 0)
-
-    let playlistId: string = ''
-    let platformName: string = ''
-
-    if (importPlatformType.value === 'wy') {
-      // 网易云音乐歌单ID解析
-      const playlistIdRegex = /(?:music\.163\.com\/.*[?&]id=|playlist\?id=|playlist\/|id=)(\d+)/i
-      const match = input.match(playlistIdRegex)
-
-      if (match && match[1]) {
-        playlistId = match[1]
-      } else {
-        const numericMatch = input.match(/^\d+$/)
-        if (numericMatch) {
-          playlistId = input
-        } else {
-          MessagePlugin.error('无法识别的网易云音乐歌单链接或ID格式')
-          load1.then((res) => res.close())
-          return
-        }
-      }
-      platformName = '网易云音乐'
-    } else if (importPlatformType.value === 'tx') {
-      // QQ音乐歌单ID解析：优先通过 SDK 解析，失败再回退到正则
-      let parsedId = ''
-      try {
-        const parsed: any = await window.api.music.requestSdk('parsePlaylistId', {
-          source: 'tx',
-          url: input
-        })
-        console.log('QQ音乐歌单解析结果', parsed)
-        if (parsed) parsedId = parsed
-      } catch (e) {}
-
-      if (parsedId) {
-        playlistId = parsedId
-      } else {
-        const qqPlaylistRegexes = [
-          // 标准歌单链接(强烈推荐)
-          /(?:y\.qq\.com\/n\/ryqq\/playlist\/|music\.qq\.com\/.*[?&]id=|playlist[?&]id=)(\d+)/i,
-          // 分享链接格式
-          /(?:i\.y\.qq\.com\/n2\/m\/share\/details\/taoge\.html.*[?&]id=)(\d+)/i,
-          // 其他可能的分享格式 https:\/\/c\d+\.y\.qq\.com\/base\/fcgi-bin\/u\?.*__=([A-Za-z0-9]+)/i,
-          // 手机版链接
-          /(?:i\.y\.qq\.com\/v8\/playsquare\/playlist\.html.*[?&]id=)(\d+)/i,
-          // 通用ID提取 - 匹配 id= 或 &id= 参数
-          /[?&]id=(\d+)/i
-        ]
-
-        let match: RegExpMatchArray | null = null
-        for (const regex of qqPlaylistRegexes) {
-          match = input.match(regex)
-          if (match && match[1]) {
-            playlistId = match[1]
-            break
-          }
-        }
-
-        if (!match || !match[1]) {
-          // 检查是否直接输入的是纯数字ID
-          const numericMatch = input.match(/^\d+$/)
-          if (numericMatch) {
-            playlistId = input
-          } else {
-            MessagePlugin.error('无法识别的QQ音乐歌单链接或ID格式，请检查链接是否正确')
-            load1.then((res) => res.close())
-            return
-          }
-        }
-      }
-      platformName = 'QQ音乐'
-    } else if (importPlatformType.value === 'kw') {
-      // 酷我音乐歌单ID解析
-      const kwPlaylistRegexes = [
-        // 标准歌单链接
-        /(?:kuwo\.cn\/playlist_detail\/|kuwo\.cn\/.*[?&]pid=)(\d+)/i,
-        // 手机版歌单链接（旧格式）
-        /(?:m\.kuwo\.cn\/h5app\/playlist\/|kuwo\.cn\/.*[?&]id=)(\d+)/i,
-        // 手机版歌单链接 (新格式)
-        /m\.kuwo\.cn\/newh5app\/playlist_detail\/(\d+)/i,
-        // 通用ID提取
-        /[?&](?:pid|id)=(\d+)/i
-      ]
-
-      let match: RegExpMatchArray | null = null
-      for (const regex of kwPlaylistRegexes) {
-        match = input.match(regex)
-        if (match && match[1]) {
-          playlistId = match[1]
-          break
-        }
-      }
-
-      if (!match || !match[1]) {
-        const numericMatch = input.match(/^\d+$/)
-        if (numericMatch) {
-          playlistId = input
-        } else {
-          MessagePlugin.error('无法识别的酷我音乐歌单链接或ID格式，请检查链接是否正确')
-          load1.then((res) => res.close())
-          return
-        }
-      }
-      platformName = '酷我音乐'
-    } else if (importPlatformType.value === 'bd') {
-      // 波点音乐歌单ID解析
-      const bdPlaylistRegexes = [
-        // 手机版歌单链接
-        /h5app\.kuwo\.cn\/m\/bodian\/collection\.html.*[?&]playlistId=(\d+)/i,
-        // 通用ID提取
-        /[?&]playlistId=(\d+)/i
-      ]
-
-      let match: RegExpMatchArray | null = null
-      for (const regex of bdPlaylistRegexes) {
-        match = input.match(regex)
-        if (match && match[1]) {
-          playlistId = match[1]
-          break
-        }
-      }
-
-      if (!match || !match[1]) {
-        const numericMatch = input.match(/^\d+$/)
-        if (numericMatch) {
-          playlistId = input
-        } else {
-          MessagePlugin.error('无法识别的波点音乐歌单链接或ID格式，请检查链接是否正确')
-          load1.then((res) => res.close())
-          return
-        }
-      }
-      platformName = '波点音乐'
-    } else if (importPlatformType.value === 'kg') {
-      // 酷狗音乐链接处理 - 传递完整链接给getUserListDetail
-      const kgPlaylistRegexes = [
-        // 标准歌单链接
-        /kugou\.com\/yy\/special\/single\/\d+/i,
-        // 手机版歌单链接 (新格式)
-        /m\.kugou\.com\/songlist\/gcid_[a-zA-Z0-9]+/i,
-        // 手机版链接 (旧格式)
-        /m\.kugou\.com\/.*[?&]id=\d+/i,
-        // 参数链接
-        /kugou\.com\/.*[?&](?:specialid|id)=\d+/i,
-        // 通用酷狗链接
-        /kugou\.com\/.*playlist/i
-      ]
-
-      let isValidLink = false
-      for (const regex of kgPlaylistRegexes) {
-        if (regex.test(input)) {
-          isValidLink = true
-          playlistId = input // 传递完整链接
-          break
-        }
-      }
-
-      if (!isValidLink) {
-        // 检查是否为纯数字ID
-        const numericMatch = input.match(/^\d+$/)
-        if (numericMatch) {
-          playlistId = input
-        } else {
-          MessagePlugin.error('无法识别的酷狗音乐歌单链接或ID格式，请检查链接是否正确')
-          load1.then((res) => res.close())
-          return
-        }
-      }
-      platformName = '酷狗音乐'
-    } else if (importPlatformType.value === 'mg') {
-      // 咪咕音乐歌单ID解析
-      const mgPlaylistRegexes = [
-        // 标准歌单链接
-        /(?:music\.migu\.cn\/.*[?&]id=)(\d+)/i,
-        // 手机版链接
-        /(?:m\.music\.migu\.cn\/.*[?&]id=)(\d+)/i,
-        // 通用ID提取
-        /[?&]id=(\d+)/i
-      ]
-
-      let match: RegExpMatchArray | null = null
-      for (const regex of mgPlaylistRegexes) {
-        match = input.match(regex)
-        if (match && match[1]) {
-          playlistId = match[1]
-          break
-        }
-      }
-
-      if (!match || !match[1]) {
-        const numericMatch = input.match(/^\d+$/)
-        if (numericMatch) {
-          playlistId = input
-        } else {
-          MessagePlugin.error('无法识别的咪咕音乐歌单链接或ID格式，请检查链接是否正确')
-          load1.then((res) => res.close())
-          return
-        }
-      }
-      platformName = '咪咕音乐'
-    } else {
-      MessagePlugin.error('不支持的平台类型')
-      load1.then((res) => res.close())
-      return
-    }
-
-    // 关闭加载提示
-    load1.then((res) => res.close())
-
-    // 获取歌单详情
-    const load2 = MessagePlugin.loading('正在获取歌单信息,请不要离开页面...', 0)
-
-    const getListDetail = async (page: number) => {
-      let detailResult: any
-      try {
-        detailResult = (await window.api.music.requestSdk('getPlaylistDetail', {
-          source: importPlatformType.value,
-          id: playlistId,
-          page: page
-        })) as any
-        console.log('list', detailResult)
-      } catch {
-        MessagePlugin.error(`获取${platformName}歌单详情失败：歌曲信息可能有误`)
-        load2.then((res) => res.close())
-        return
-      }
-
-      if (detailResult.error) {
-        MessagePlugin.error(`获取${platformName}歌单详情失败：` + detailResult.error)
-        load2.then((res) => res.close())
-        return
-      }
-
-      return detailResult
-    }
-
-    let page: number = 1
-    const detailResult = await getListDetail(page)
-    const playlistInfo = detailResult.info
-    let songs: Array<any> = detailResult.list || []
-
-    if (songs.length === 0) {
-      MessagePlugin.warning('该歌单没有歌曲')
-      load2.then((res) => res.close())
-      return
-    }
-
-    while (true) {
-      if (detailResult.total < songs.length) break
-      page++
-      const { list: songsList } = await getListDetail(page)
-      if (!(songsList && songsList.length)) {
-        break
-      }
-      songs = songs.concat(songsList)
-    }
-
-    // 处理导入结果
-    let successCount = 0
-    let failCount = 0
-
-    // 为酷狗音乐获取封面图片
-    if (importPlatformType.value === 'kg') {
-      load2.then((res) => res.close())
-      const load3 = MessagePlugin.loading('正在获取歌曲封面...')
-      if (songs.length > 100) MessagePlugin.info('歌曲较多，封面获取可能较慢')
-
-      try {
-        await setPicForPlaylist(songs, importPlatformType.value)
-      } catch (error) {
-        console.warn('获取封面失败，但继续导入:', error)
-      }
-
-      load3.then((res) => res.close())
-      const load4 = MessagePlugin.loading('正在创建本地歌单...')
-
-      const createResult = await songListAPI.create(
-        `${playlistInfo.name} (导入)`,
-        playlistInfo.desc
-          ? playlistInfo.desc
-          : `从${platformName}导入 - 原歌单：${playlistInfo.name}`,
-        importPlatformType.value,
-        {
-          playlistId
-        }
-      )
-
-      const newPlaylistId = createResult.data!.id
-      await songListAPI.updateCover(newPlaylistId, detailResult.info.img)
-
-      if (!createResult.success) {
-        MessagePlugin.error('创建本地歌单失败：' + createResult.error)
-        load4.then((res) => res.close())
-        return
-      }
-
-      const addResult = await songListAPI.addSongs(newPlaylistId, songs)
-      load4.then((res) => res.close())
-
-      if (addResult.success) {
-        const added = (addResult.data && (addResult.data as any).added) ?? songs.length
-        successCount = added
-        failCount = Math.max(0, songs.length - added)
-      } else {
-        successCount = 0
-        failCount = songs.length
-        console.error('批量添加歌曲失败:', addResult.error)
-      }
-      addPlaylistState({
-        id: newPlaylistId,
-        name: `${playlistInfo.name} (导入)`,
-        description: playlistInfo.desc
-          ? playlistInfo.desc
-          : `从${platformName}导入 - 原歌单：${playlistInfo.name}`,
-        coverImgUrl: detailResult.info.img || 'default-cover',
-        createTime: new Date().toISOString(),
-        updateTime: new Date().toISOString(),
-        source: importPlatformType.value as any,
-        meta: { playlistId }
-      } as SongList)
-    } else {
-      const createResult = await songListAPI.create(
-        `${playlistInfo.name} (导入)`,
-        playlistInfo.desc
-          ? playlistInfo.desc
-          : `从${platformName}导入 - 原歌单：${playlistInfo.name}`,
-        importPlatformType.value,
-        {
-          playlistId
-        }
-      )
-
-      const newPlaylistId = createResult.data!.id
-      await songListAPI.updateCover(newPlaylistId, detailResult.info.img)
-
-      if (!createResult.success) {
-        MessagePlugin.error('创建本地歌单失败：' + createResult.error)
-        load2.then((res) => res.close())
-        return
-      }
-
-      const addResult = await songListAPI.addSongs(newPlaylistId, songs)
-      load2.then((res) => res.close())
-
-      if (addResult.success) {
-        const added = (addResult.data && (addResult.data as any).added) ?? songs.length
-        successCount = added
-        failCount = Math.max(0, songs.length - added)
-      } else {
-        successCount = 0
-        failCount = songs.length
-        console.error('批量添加歌曲失败:', addResult.error)
-      }
-      addPlaylistState({
-        id: newPlaylistId,
-        name: `${playlistInfo.name} (导入)`,
-        description: playlistInfo.desc
-          ? playlistInfo.desc
-          : `从${platformName}导入 - 原歌单：${playlistInfo.name}`,
-        coverImgUrl: detailResult.info.img || 'default-cover',
-        createTime: new Date().toISOString(),
-        updateTime: new Date().toISOString(),
-        source: importPlatformType.value as any,
-        meta: { playlistId }
-      } as SongList)
-    }
-
-    // 显示导入结果
-    if (successCount > 0) {
-      MessagePlugin.success(
-        `从${platformName}导入完成！成功导入 ${successCount} 首歌曲` +
-          (failCount > 0 ? `，${failCount} 首歌曲导入失败` : '')
-      )
-    } else {
-      MessagePlugin.error('导入失败，没有成功导入任何歌曲')
-    }
+    await runPlaylistImport({value:input,importerId:originalImporterId}, async request => {
+      const selected = playlistImporters.value.find(item => item.publicId === (request.importerId ?? originalImporterId))
+      if (!selected) throw new Error('所选歌单导入器已停用或不存在，请重新选择')
+      await executeNetworkPlaylistImport(request.value, selected)
+    })
   } catch (error) {
-    console.error('网络歌单导入失败:', error)
-    MessagePlugin.error('导入失败：' + (error instanceof Error ? error.message : '未知错误'))
+    MessagePlugin.error(error instanceof Error ? error.message : String(error))
+  }
+}
+
+const executeNetworkPlaylistImport = async (input: string, importer: (typeof availableImporters.value)[number]) => {
+  const loading = await MessagePlugin.loading('正在获取歌单信息...', 0)
+  let createdId: string | undefined
+  try {
+    const seen = new Set<string>()
+    const tracks = new Map<string, any>()
+    let cursor: string | undefined
+    let name = importer.title
+    let description = ''
+    let artwork = ''
+    do {
+      const result = await desktopBridge.api.plugins.importerTracks(importer.pluginId, importer.id, {
+        value: input,
+        cursor,
+        limit: 100
+      })
+      name = result.name || name
+      description = result.playlist?.description || description
+      artwork = result.playlist?.artworkUrl || artwork
+      for (const item of result.items)
+        tracks.set(
+          item.ref.pluginId + ':' + item.ref.providerId + ':' + item.ref.id,
+          toAppTrack(item)
+        )
+      cursor = result.nextCursor
+      if (cursor && seen.has(cursor)) throw new Error('插件返回了重复的分页游标，已停止导入')
+      if (cursor) seen.add(cursor)
+      if (seen.size > 1000 || tracks.size > 100000) throw new Error('歌单过大，请分批导入')
+    } while (cursor)
+    if (!tracks.size) {
+      MessagePlugin.warning('该歌单没有歌曲')
+      return
+    }
+    const created = await songListAPI.create(
+      name + ' (导入)',
+      description || '从' + importer.title + '导入',
+      importer.providerId || 'local',
+      { playlistId: input, pluginId: importer.pluginId, importerId: importer.id }
+    )
+    if (!created.success || !created.data) throw new Error(created.error || '创建歌单失败')
+    createdId = created.data.id
+    const result = await songListAPI.addSongs(createdId, [...tracks.values()])
+    if (!result.success) throw new Error(result.error || '保存歌曲失败')
+    if (artwork) await songListAPI.updateCover(createdId, artwork)
+    createdId = undefined
+    await loadPlaylists()
+    MessagePlugin.success('歌单导入完成，共 ' + tracks.size + ' 首歌曲')
+  } catch (error) {
+    if (createdId) await songListAPI.delete(createdId)
+    MessagePlugin.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    loading.close()
   }
 }
 
@@ -1101,7 +837,7 @@ const downloadPlaylist = async (playlist: SongList) => {
     // 1. 收集所有可能的音质选项
     // 我们使用标准的 QUALITY_ORDER 作为基础，展示所有可能的选项
     // 或者，我们可以收集当前歌单中所有歌曲支持的音质合集
-    const allPossibleTypes = QUALITY_ORDER.map((t) => ({ type: t, size: '' }))
+    const allPossibleTypes = batchQualityChoices(songs)
 
     // 2. 弹出音质选择框
     const userQuality = await createQualityDialog(
@@ -1119,7 +855,7 @@ const downloadPlaylist = async (playlist: SongList) => {
 
       let qualityToUse = userQuality
       if (song.types && song.types.length > 0) {
-        const best = calculateBestQuality(song.types, userQuality)
+        const best = calculateBestQuality(song.types, userQuality, pluginQualityOrder(song.source))
         if (best) qualityToUse = best
       }
 
@@ -1144,11 +880,13 @@ const downloadPlaylist = async (playlist: SongList) => {
       return
     }
 
-    await window.api.music.requestSdk('downloadBatchSongs', {
+    const results=await desktopBridge.api.music.requestSdk('downloadBatchSongs', {
       source: songs[0]?.source || 'wy',
       tasks
     })
-    MessagePlugin.success(`已添加 ${tasks.length} 首歌曲到下载队列`)
+    const count=results.filter((row:any)=>row.success).length
+    if(count)MessagePlugin.success(`已添加 ${count} 首歌曲到下载队列`)
+    else if(results.length)MessagePlugin.error(results[0]?.error||'批量添加下载任务失败')
   } catch (error) {
     console.error('Download playlist failed:', error)
     MessagePlugin.error('下载失败')
@@ -1340,77 +1078,18 @@ const handleDownloadCloudPlaylist = async (pl: any) => {
   }
 }
 
-const handleDeleteCloudPlaylist = async (pl: SongList) => {
-  const confirm = DialogPlugin.confirm({
-    header: '删除云端歌单',
-    body: `确定要删除云端歌单 "${pl.name}" 吗？此操作不可恢复。`,
-    onConfirm: async () => {
-      confirm.destroy()
-      try {
-        await cloudSongListAPI.deleteUserSongList(pl.id)
-        MessagePlugin.success('删除成功')
-        removePlaylistState(pl.id)
-      } catch (e: any) {
-        MessagePlugin.error('删除失败: ' + e.message)
-      }
-    },
-    onCancel: () => confirm.destroy()
-  })
-}
+const handleDeleteCloudPlaylist = (playlist: SongList) => confirmPlaylistDelete(playlist,'cloud')
+const handleDeletePlaylist = (playlist: SongList) => confirmPlaylistDelete(playlist,'local')
+const handleDeleteBoth = (playlist: SongList) => confirmPlaylistDelete(playlist,'both')
 
-const handleDeletePlaylist = async (pl: SongList) => {
-  const isSynced = pl.meta?.isSynced && pl.meta?.cloudId
-
-  const dialog = DialogPlugin.confirm({
-    header: '删除歌单',
-    body: `确定要删除歌单 "${pl.name}" 吗？` + (isSynced ? ' (云端副本将保留)' : ''),
-    onConfirm: async () => {
-      dialog.destroy()
-      try {
-        const result = await songListAPI.delete(pl.id)
-        if (result.success) {
-          MessagePlugin.success('歌单删除成功')
-          removePlaylistState(pl.id)
-        } else {
-          MessagePlugin.error(result.error || '删除歌单失败')
-        }
-      } catch (error) {
-        console.error('删除歌单失败:', error)
-        MessagePlugin.error('删除歌单失败')
-      }
-    },
-    onCancel: () => dialog.destroy()
-  })
-}
-
-const handleDeleteBoth = async (pl: SongList) => {
-  const dialog = DialogPlugin.confirm({
-    header: '删除歌单',
-    body: `确定要删除歌单 "${pl.name}" (本地和云端) 吗？`,
-    onConfirm: async () => {
-      dialog.destroy()
-      try {
-        // Delete cloud
-        if (pl.meta?.cloudId) {
-          await cloudSongListAPI
-            .deleteUserSongList(pl.meta.cloudId)
-            .catch((e) => console.error('Cloud delete failed', e))
-        }
-
-        // Delete local
-        const result = await songListAPI.delete(pl.id)
-        if (result.success) {
-          MessagePlugin.success('删除成功')
-          await loadPlaylists()
-        } else {
-          MessagePlugin.error(result.error || '删除本地歌单失败')
-        }
-      } catch (error) {
-        MessagePlugin.error('删除失败')
-      }
-    },
-    onCancel: () => dialog.destroy()
-  })
+const playlistShareMenu = {
+  label: '分享歌单',
+  key: 'share-playlist-menu',
+  icon: renderIcon(ShareIcon),
+  children: [
+    { label: '分享到社区', key: 'share-playlist-community', icon: renderIcon(ChatBubbleIcon) },
+    { label: '分享到社交软件', key: 'share-playlist', icon: renderIcon(LinkIcon) }
+  ]
 }
 
 // 右键菜单项配置 (Naive UI Dropdown 格式)
@@ -1426,7 +1105,7 @@ const contextMenuOptions = computed(() => {
       { label: '播放歌单', key: 'play', icon: renderIcon(PlayCircleIcon) },
       { label: '查看详情', key: 'view', icon: renderIcon(ViewListIcon) },
       { type: 'divider', key: 'd1' },
-      { label: '分享歌单', key: 'share-playlist', icon: renderIcon(ShareIcon) },
+      playlistShareMenu,
       { label: '下载到本地', key: 'download-cloud', icon: renderIcon(CloudDownloadIcon) },
       { type: 'divider', key: 'd2' },
       { label: '删除云端歌单', key: 'delete-cloud', icon: renderIcon(DeleteIcon) }
@@ -1460,7 +1139,7 @@ const contextMenuOptions = computed(() => {
   }
 
   items.push(
-    { label: '分享歌单', key: 'share-playlist', icon: renderIcon(ShareIcon) },
+    playlistShareMenu,
     { label: '全部下载', key: 'download-all', icon: renderIcon(DownloadIcon) },
     { type: 'divider', key: 'd2' },
     { label: '编辑歌单', key: 'edit', icon: renderIcon(Edit2Icon) },
@@ -1510,6 +1189,9 @@ const handleContextMenuSelect = async (key: string) => {
     case 'upload-cloud':
       handleUploadToCloud(pl)
       break
+    case 'share-playlist-community':
+      openCommunityShare({ type: 'playlist', playlist: pl })
+      break
     case 'share-playlist':
       handleSharePlaylist(pl)
       break
@@ -1541,24 +1223,18 @@ const handleContextMenuSelect = async (key: string) => {
 
 // 导出歌单处理函数
 const handleExportPlaylist = async (pl: SongList) => {
+  const {id,name} = pl
   try {
-    const res = await songListAPI.getSongs(pl.id)
-    if (!res.success) {
-      MessagePlugin.error(res.error || '获取歌单歌曲失败')
-      return
-    }
-    const songs = res.data || []
-    if (songs.length === 0) {
-      MessagePlugin.warning('歌单中没有可导出的歌曲')
-      return
-    }
-    const filtered = songs.filter((s) => s.source !== 'local')
-    const removed = songs.length - filtered.length
-    const safeName = pl.name.replace(/[\\/:*?"<>|]+/g, '_')
-    const fileName = `CeruMusic-${safeName}.cmpl`
-    const saved = await exportPlaylistToFile(filtered, fileName)
-    if (removed > 0) MessagePlugin.info(`已筛除 ${removed} 首本地歌曲`)
-    MessagePlugin.success(`歌单已导出为 ${saved}`)
+    await runPlaylistExport({id,name}, async format => {
+      const res = await songListAPI.getSongs(id)
+      if (!res.success) throw Error(res.error || '获取歌单歌曲失败')
+      const songs = res.data ?? [], filtered = songs.filter(song => song.source !== 'local')
+      if (!filtered.length) { MessagePlugin.warning('歌单中没有可导出的歌曲'); return }
+      const safeName = name.replace(/[\\/:*?"<>|]+/g, '_')
+      const saved = await exportPlaylistToFile(filtered, `CeruMusic-${safeName}.${format}`, format)
+      if (songs.length > filtered.length) MessagePlugin.info(`已筛除 ${songs.length - filtered.length} 首本地歌曲`)
+      MessagePlugin.success(`歌单已导出为 ${saved}`)
+    })
   } catch (e) {
     MessagePlugin.error(`导出失败: ${(e as Error).message}`)
   }
@@ -1638,9 +1314,10 @@ onDeactivated(() => {
       <!-- 页面标题和操作 -->
       <div class="page-header">
         <div class="header-left">
-          <h2>本地歌单</h2>
+          <h2>歌单</h2>
         </div>
         <div class="header-actions">
+          <PluginSlot name="playlist.header.actions" />
           <!-- <t-button theme="default" @click="openMusicFolder">
             <i class="iconfont icon-shouye"></i>
             打开文件夹
@@ -1820,13 +1497,15 @@ onDeactivated(() => {
           </t-button>
         </div>
       </div>
+      <PluginPlaylistSections :ready="!loading" />
+      <AccountCollections capability="playlists" />
     </div>
 
     <!-- 创建歌单对话框 -->
     <t-dialog
       v-model:visible="showCreatePlaylistDialog"
       :cancel-btn="{ content: '取消' }"
-      :confirm-btn="{ content: '创建', theme: 'primary' }"
+      :confirm-btn="{ content: '创建', theme: 'primary', loading: creatingPlaylist }"
       header="创建新歌单"
       placement="center"
       width="500px"
@@ -1837,6 +1516,7 @@ onDeactivated(() => {
           <t-form-item label="歌单名称" name="name" required>
             <t-input
               v-model="newPlaylistForm.name"
+              :maxlength="512"
               clearable
               placeholder="请输入歌单名称"
               @keyup.enter="createPlaylist"
@@ -1887,17 +1567,27 @@ onDeactivated(() => {
             <i class="iconfont icon-youjiantou"></i>
           </div>
         </div>
-        <div class="import-option" @click="importFromNetwork">
+        <div
+          v-for="entry in visibleImportMenus"
+          :key="entry.value"
+          :aria-disabled="importMenuBusy"
+          class="import-option"
+          role="button"
+          tabindex="0"
+          @click="openPluginImport(entry)"
+          @keydown.enter="openPluginImport(entry)"
+          @keydown.space.prevent="openPluginImport(entry)"
+        >
           <div class="option-icon">
-            <i class="iconfont icon-wangluo"></i>
+            <t-icon name="internet" />
           </div>
           <div class="option-content">
-            <h4>从网络歌单</h4>
-            <p>导入网易云音乐、QQ音乐等平台歌单</p>
-            <span class="coming-soon">实验性功能</span>
+            <h4>{{ entry.title }}</h4>
+            <p v-if="entry.description">{{ entry.description }}</p>
+            <small class="import-provider">{{ entry.pluginName }}</small>
           </div>
           <div class="option-arrow">
-            <i class="iconfont icon-youjiantou"></i>
+            <t-icon name="chevron-right" />
           </div>
         </div>
       </div>
@@ -1905,137 +1595,62 @@ onDeactivated(() => {
     <!-- 网络歌单导入对话框 -->
     <t-dialog
       v-model:visible="showNetworkImportDialog"
+      :destroy-on-close="false"
+      :lazy="false"
       :cancel-btn="{ content: '取消', variant: 'outline' }"
       :confirm-btn="{ content: '开始导入', theme: 'primary' }"
       :style="{ maxHeight: '80vh' }"
-      header="导入网络歌单"
+      :header="importDialogTitle"
       placement="center"
       width="600px"
       @cancel="cancelNetworkImport"
       @confirm="confirmNetworkImport"
     >
       <div class="network-import-content">
-        <!-- 平台选择 -->
         <div class="platform-selector">
           <label class="form-label">选择导入平台</label>
           <t-radio-group v-model="importPlatformType" variant="primary-filled">
-            <t-radio-button value="wy"> 网易云音乐 </t-radio-button>
-            <t-radio-button value="tx"> QQ音乐 </t-radio-button>
-            <t-radio-button value="kw"> 酷我音乐 </t-radio-button>
-            <t-radio-button value="bd"> 波点音乐 </t-radio-button>
-            <t-radio-button value="kg"> 酷狗音乐 </t-radio-button>
-            <t-radio-button value="mg"> 咪咕音乐 </t-radio-button>
+            <t-radio-button
+              v-for="item in availableImporters"
+              :key="item.value"
+              :value="item.value"
+              >{{ item.title }}</t-radio-button
+            >
           </t-radio-group>
         </div>
-
-        <!-- 内容区域 - 添加过渡动画 -->
         <div class="import-content-wrapper">
-          <transition mode="out-in" name="fade-slide">
-            <div :key="importPlatformType" class="import-content">
-              <div style="margin-bottom: 1em">
-                请输入{{
-                  importPlatformType === 'wy'
-                    ? '网易云音乐'
-                    : importPlatformType === 'tx'
-                      ? 'QQ音乐'
-                      : importPlatformType === 'kw'
-                        ? '酷我音乐'
-                        : importPlatformType === 'bd'
-                          ? '波点音乐'
-                          : importPlatformType === 'kg'
-                            ? '酷狗音乐'
-                            : importPlatformType === 'mg'
-                              ? '咪咕音乐'
-                              : '音乐平台'
-                }}歌单链接或歌单ID，系统将自动识别格式并导入歌单中的所有歌曲到本地歌单。
-              </div>
-              <t-input
-                v-model="networkPlaylistUrl"
-                :placeholder="
-                  importPlatformType === 'wy'
-                    ? '支持链接或ID：https://music.163.com/playlist?id=123456789 或 123456789'
-                    : importPlatformType === 'tx'
-                      ? '支持链接或ID：https://y.qq.com/n/ryqq/playlist/123456789 或 123456789'
-                      : importPlatformType === 'kw'
-                        ? '支持链接或ID：http://www.kuwo.cn/playlist_detail/123456789 或 123456789'
-                        : importPlatformType === 'bd'
-                          ? '支持链接或ID：https://h5app.kuwo.cn/m/bodian/collection.html?playlistId=123456789 或 123456789'
-                          : importPlatformType === 'kg'
-                            ? '手机链接或酷狗码：https://www.kugou.com/yy/special/single/123456789 或 123456789'
-                            : importPlatformType === 'mg'
-                              ? '支持链接或ID：https://music.migu.cn/v3/music/playlist/123456789 或 123456789'
-                              : '请输入歌单链接或ID'
-                "
-                autofocus
-                class="url-input"
-                clearable
-                @enter="confirmNetworkImport"
-              />
-
-              <div class="import-tips">
-                <p class="tip-title">
-                  {{
-                    importPlatformType === 'wy'
-                      ? '网易云音乐'
-                      : importPlatformType === 'tx'
-                        ? 'QQ音乐'
-                        : importPlatformType === 'kw'
-                          ? '酷我音乐'
-                          : importPlatformType === 'bd'
-                            ? '波点音乐'
-                            : importPlatformType === 'kg'
-                              ? '酷狗音乐'
-                              : importPlatformType === 'mg'
-                                ? '咪咕音乐'
-                                : '音乐平台'
-                  }}支持的输入格式：
-                </p>
-                <ul v-if="importPlatformType === 'wy'" class="tip-list">
-                  <li>完整链接：https://music.163.com/playlist?id=123456789</li>
-                  <li>手机链接：https://music.163.com/m/playlist?id=123456789</li>
-                  <li>分享链接：https://y.music.163.com/m/playlist/123456789</li>
-                  <li>纯数字ID：123456789</li>
-                  <li>其他包含ID的网易云链接格式</li>
-                </ul>
-                <ul v-else-if="importPlatformType === 'tx'" class="tip-list">
-                  <li>完整链接：https://y.qq.com/n/ryqq/playlist/123456789</li>
-                  <li>手机链接：https://i.y.qq.com/v8/playsquare/playlist.html?id=123456789</li>
-                  <li>分享链接：https://i.y.qq.com/n2/m/share/details/taoge.html?id=123456789</li>
-                  <li>其他分享：https://c.y.qq.com/base/fcgi-bin/u?__=123456789</li>
-                  <li>纯数字ID：123456789</li>
-                </ul>
-                <ul v-else-if="importPlatformType === 'kw'" class="tip-list">
-                  <li>完整链接：http://www.kuwo.cn/playlist_detail/123456789</li>
-                  <li>手机链接：http://m.kuwo.cn/h5app/playlist/123456789</li>
-                  <li>参数链接：http://www.kuwo.cn/playlist?pid=123456789</li>
-                  <li>纯数字ID：123456789</li>
-                  <li>其他包含ID的酷我音乐链接格式</li>
-                </ul>
-                <ul v-else-if="importPlatformType === 'bd'" class="tip-list">
-                  <li>
-                    手机链接：https://h5app.kuwo.cn/m/bodian/collection.html?playlistId=123456789
-                  </li>
-                  <li>纯数字ID：123456789</li>
-                  <li>其他包含ID的波点音乐链接格式</li>
-                </ul>
-                <ul v-else-if="importPlatformType === 'kg'" class="tip-list">
-                  <li>酷狗码（推荐）：123456789</li>
-                  <li>完整链接：https://www.kugou.com/yy/special/single/123456789</li>
-                  <li>手机版链接：https://m.kugou.com/songlist/gcid_3z9vj0yqz4bz00b</li>
-                  <li>旧版手机链接：https://m.kugou.com/playlist?id=123456789</li>
-                  <li>参数链接：https://www.kugou.com/playlist?specialid=123456789</li>
-                </ul>
-                <ul v-else-if="importPlatformType === 'mg'" class="tip-list">
-                  <li>完整链接：https://music.migu.cn/v3/music/playlist/123456789</li>
-                  <li>手机链接：https://m.music.migu.cn/playlist?id=123456789</li>
-                  <li>参数链接：https://music.migu.cn/playlist?id=123456789</li>
-                  <li>纯数字ID：123456789</li>
-                  <li>其他包含ID的咪咕音乐链接格式</li>
-                </ul>
-                <p class="tip-note">智能识别：系统会自动从输入中提取歌单ID</p>
-              </div>
+          <div class="import-content">
+            <p class="import-description">
+              {{ selectedImporter?.description || '粘贴歌单链接或 ID，将歌曲导入到本地歌单。' }}
+            </p>
+            <t-input
+              v-model="networkPlaylistUrl"
+              :placeholder="selectedImporter?.placeholder || '请输入歌单链接或 ID'"
+              autofocus
+              clearable
+              class="url-input"
+              @enter="confirmNetworkImport"
+            />
+            <div class="import-tips">
+              <p class="tip-title">
+                {{ selectedImporter?.examples?.length ? '支持的输入格式' : '导入说明' }}
+              </p>
+              <ul v-if="selectedImporter?.examples?.length" class="tip-list">
+                <li v-for="example in selectedImporter?.examples || []" :key="example.value">
+                  {{ example.label }}：{{ example.value }}
+                </li>
+              </ul>
+              <p v-else class="tip-fallback">
+                {{ selectedImporter?.placeholder || '从所选平台复制歌单分享链接，或输入歌单 ID。' }}
+              </p>
+              <p v-for="note in selectedImporter?.instructions || []" :key="note" class="tip-note">
+                {{ note }}
+              </p>
+              <p v-if="!selectedImporter?.instructions?.length" class="tip-note">
+                请使用可公开访问的歌单；具体支持的链接格式以当前插件为准。
+              </p>
             </div>
-          </transition>
+          </div>
         </div>
       </div>
     </t-dialog>
@@ -2158,168 +1773,102 @@ onDeactivated(() => {
 .network-import-content {
   max-height: 60vh;
   overflow-y: auto;
-  scrollbar-width: none;
-  padding: 0 10px;
-  // 自定义滚动条样式
-  &::-webkit-scrollbar {
-    width: 6px;
-  }
-
-  &::-webkit-scrollbar-track {
-    background: #f1f1f1;
-    border-radius: 3px;
-  }
-
-  &::-webkit-scrollbar-thumb {
-    background: #c1c1c1;
-    border-radius: 3px;
-
-    &:hover {
-      background: #a8a8a8;
-    }
-  }
+  padding: 0 4px;
 
   .platform-selector {
-    margin-bottom: 2rem;
-    position: sticky;
-    top: 0;
-    background: var(--td-bg-color-container);
-    z-index: 10;
-    padding: 0.5rem 0;
-    margin: -0.5rem 0 1.5rem 0;
-    border-bottom: 1px solid var(--local-border);
+    margin-bottom: 20px;
 
     .form-label {
       display: block;
-      margin-bottom: 1rem;
+      margin-bottom: 10px;
       font-weight: 600;
-      color: var(--local-text-primary);
-      font-size: 15px;
+      color: var(--td-text-color-primary);
+      font-size: 14px;
     }
 
     :deep(.t-radio-group) {
       width: 100%;
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      height: auto;
+      grid-auto-rows: 36px;
+      gap: 6px;
+      padding: 6px;
+      border-radius: 10px;
+      background: var(--td-bg-color-secondarycontainer);
     }
 
     :deep(.t-radio-button) {
+      min-width: 0;
+      height: 36px;
       display: flex;
       justify-content: center;
       align-items: center;
+      border-radius: 6px;
+
+      &::before,
+      &::after {
+        display: none;
+      }
 
       .t-radio-button__label {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 0.5rem;
         font-weight: 500;
         text-align: center;
-
-        .iconfont {
-          font-size: 16px;
-          transition: all 0.2s ease;
-        }
-      }
-
-      &.t-is-checked .t-radio-button__label .iconfont {
-        transform: scale(1.1);
       }
     }
-  }
-
-  .import-content-wrapper {
-    position: relative;
-    min-height: 200px;
-    flex: 1;
   }
 
   .import-content {
     .import-description {
-      margin-bottom: 1.25rem;
-      color: var(--local-text-secondary);
-      font-size: 14px;
+      margin-bottom: 12px;
+      color: var(--td-text-color-secondary);
+      font-size: 13px;
       line-height: 1.6;
-      padding: 1rem;
-      background: var(--local-tips-bg);
-      border-radius: 8px;
-      border-left: 4px solid var(--td-brand-color-4);
     }
 
     .url-input {
-      margin-bottom: 1.5rem;
+      margin-bottom: 16px;
     }
 
     .import-tips {
-      background: var(--local-tips-bg);
-      border-radius: 12px;
-      padding: 1.25rem;
-      border: 1px solid var(--local-border);
-      position: relative;
-      overflow: hidden;
-
-      &::before {
-        content: '';
-        position: absolute;
-        top: 0;
-        left: 0;
-        width: 4px;
-        height: 100%;
-        background: linear-gradient(to bottom, var(--td-brand-color-4), var(--td-brand-color-6));
-      }
+      background: var(--td-bg-color-secondarycontainer);
+      border-radius: 10px;
+      padding: 16px;
+      border: 1px solid var(--td-component-stroke);
 
       .tip-title {
-        margin: 0 0 0.75rem 0;
+        margin: 0 0 10px;
         font-weight: 600;
-        color: var(--local-text-primary);
-        font-size: 15px;
-        display: flex;
-        align-items: center;
-        gap: 0.5rem;
-
-        &::before {
-          content: '💡';
-          font-size: 16px;
-        }
+        color: var(--td-text-color-primary);
+        font-size: 14px;
       }
 
       .tip-list {
-        margin: 0 0 0.75rem 0;
-        padding-left: 1.5rem;
+        margin: 0;
+        padding: 0;
+        list-style: none;
 
         li {
-          color: var(--local-text-secondary);
+          color: var(--td-text-color-secondary);
           font-size: 13px;
-          margin-bottom: 0.5rem;
-          font-family: 'SF Mono', 'Monaco', 'Consolas', monospace;
-          padding: 0.25rem 0.5rem;
-          background: var(--local-code-bg);
-          border-radius: 4px;
-          transition: all 0.2s ease;
-
-          &:hover {
-            background: var(--local-code-hover-bg);
-            transform: translateX(4px);
-          }
+          line-height: 1.7;
+          margin-bottom: 6px;
+          overflow-wrap: anywhere;
         }
       }
 
-      .tip-note {
-        margin: 0;
-        color: var(--local-text-tertiary);
-        font-size: 12px;
-        font-style: italic;
-        display: flex;
-        align-items: center;
-        gap: 0.5rem;
-        padding: 0.5rem;
-        background: var(--local-note-bg);
-        border-radius: 6px;
+      .tip-fallback {
+        color: var(--td-text-color-secondary);
+        font-size: 13px;
+        line-height: 1.7;
+        overflow-wrap: anywhere;
+      }
 
-        &::before {
-          content: '✨';
-          font-size: 14px;
-        }
+      .tip-note {
+        margin: 10px 0 0;
+        color: var(--td-text-color-secondary);
+        font-size: 12px;
+        line-height: 1.7;
       }
     }
   }
@@ -2835,15 +2384,11 @@ onDeactivated(() => {
       margin: 0;
     }
 
-    .coming-soon {
-      display: inline-block;
-      background: var(--local-warning-bg);
-      color: var(--local-warning-text);
-      padding: 0.125rem 0.5rem;
-      border-radius: 0.25rem;
-      font-size: 0.75rem;
-      font-weight: 500;
-      margin-top: 0.5rem;
+    .import-provider {
+      display: block;
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--local-text-tertiary);
     }
   }
 

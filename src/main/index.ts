@@ -1,3 +1,8 @@
+import { rendererEntryArgument } from './windows/rendererEntry'
+import {
+  showOrRecreateMainWindow,
+  toggleMainWindowFromTray
+} from './windows/mainWindowLifecycle'
 import {
   app,
   shell,
@@ -9,14 +14,21 @@ import {
   Tray,
   Menu,
   desktopCapturer,
+  protocol,
   session,
   nativeImage,
+  nativeTheme,
+  powerMonitor,
   clipboard,
+  Notification,
   type WebContents,
   BrowserWindowConstructorOptions
 } from 'electron'
 import { configManager } from './services/ConfigManager'
+import { openLocalMedia } from './services/musicSdk/localSource'
+import { createCoverHandler } from './services/musicCache/coverProtocol'
 import menuBarLyric from './services/menuBarLyric'
+import { allowCrossOriginEmbeds } from './services/iframeEmbed'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/logo.png?asset'
@@ -31,17 +43,20 @@ import './events/directorySettings'
 import './events/pluginNotice'
 import initLyricIpc from './events/lyric'
 import { initPluginNotice } from './events/pluginNotice'
+import { bindPluginUIWindow, setPluginUISuppressed } from './services/plugin/uiBridge'
+import { interceptsLyrics } from './services/plugin/operations/bus'
 import './events/localMusic'
 import fs from 'node:fs'
 import { initHotkeyService } from './services/hotkeys'
 import { deepLinkRouter } from './router'
+import { accountOAuthCallbacks } from './services/plugin/accounts/oauth'
 import { thumbarService } from './services/thumbarService'
-import {
-  setupDeepLinks,
-  consumePendingShareIds,
-  consumePendingPlaylistShareIds,
-  consumePendingLtCodes
-} from './router/routes'
+import { nativeMediaService, canLoadNativeMedia } from './services/nativeMediaService'
+import { registerWindowsAumid } from './services/windowsAumid'
+import { setupDeepLinks, bufferEarlyDeepLink } from './router/routes'
+import { getPendingDeepLinks, acknowledgeDeepLink, enqueueDeepLink } from './router/pendingLinks'
+import { initNetworkProxyConfig, registerProxyAuthentication } from './services/networkProxy'
+import { applyTrustSystemCertificates, TRUST_SYSTEM_CA_KEY } from './services/systemCaTrust'
 
 // Initialize deep link routes
 setupDeepLinks()
@@ -99,29 +114,51 @@ const consumeScreenSourceLookupGrant = (webContentsId: number): boolean => {
   return true
 }
 
-// const hasMediaPermissionGrant = (webContentsId: number): boolean => {
-//   const grant = getMediaCaptureGrant(webContentsId)
-//   return !!grant && grant.remainingMediaRequests > 0
-// }
+const hasMediaPermissionGrant = (webContentsId: number): boolean => {
+  const grant = getMediaCaptureGrant(webContentsId)
+  return !!grant && grant.remainingMediaRequests > 0
+}
 
-// const consumeMediaPermissionGrant = (webContentsId: number): boolean => {
-//   const grant = getMediaCaptureGrant(webContentsId)
-//   if (!grant || grant.remainingMediaRequests <= 0) return false
-//   grant.remainingMediaRequests -= 1
-//   if (!grant.allowScreenSourceLookup && grant.remainingMediaRequests <= 0) {
-//     mediaCaptureGrants.delete(webContentsId)
-//   }
-//   return true
-// }
+const consumeMediaPermissionGrant = (webContentsId: number): boolean => {
+  const grant = getMediaCaptureGrant(webContentsId)
+  if (!grant || grant.remainingMediaRequests <= 0) return false
+  grant.remainingMediaRequests -= 1
+  if (!grant.allowScreenSourceLookup && grant.remainingMediaRequests <= 0) {
+    mediaCaptureGrants.delete(webContentsId)
+  }
+  return true
+}
 
 const queueOpenPlaylist = (filePath: string) => {
   if (!filePath) return
   if (!/\.(cmpl|cpl)$/i.test(filePath)) return
   if (!pendingPlaylistFiles.includes(filePath)) pendingPlaylistFiles.push(filePath)
-  if (mainWindow && !mainWindow.webContents.isLoadingMainFrame()) {
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isDestroyed() &&
+    !mainWindow.webContents.isLoadingMainFrame()
+  ) {
     // 已加载，立即分发并清空队列
     pendingPlaylistFiles.forEach((p) => mainWindow!.webContents.send('open-playlist-file', p))
     pendingPlaylistFiles = []
+  }
+}
+function queueOpenPlugin(filePath: string) {
+  if (!/\.js$/i.test(filePath) || !path.isAbsolute(filePath)) return
+  enqueueDeepLink('plugin-file', path.resolve(filePath))
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('deeplink:changed')
+  }
+}
+function handleExternalArguments(argv: string[]) {
+  for (const value of argv) {
+    if (accountOAuthCallbacks.accept(value)) continue
+    if (/^ceru(?:music)?:\/\//i.test(value)) {
+      if (mainWindow && !mainWindow.isDestroyed()) deepLinkRouter.match(mainWindow, value)
+      else bufferEarlyDeepLink(value)
+    } else if (/\.(cmpl|cpl)$/i.test(value)) queueOpenPlaylist(value)
+    else if (/\.js$/i.test(value)) queueOpenPlugin(value)
   }
 }
 process.on('unhandledRejection', (reason: any) => {
@@ -132,13 +169,30 @@ process.on('uncaughtException', (error: any) => {
   console.error('Uncaught Exception:', error?.message || error)
 })
 
+// 关闭 Chromium 自带媒体会话（SMTC / MPRIS / NowPlayingInfoCenter）。
+//
+// 背景：页面上只要有 <audio> 在播放，Chromium 就会自己向系统注册一个媒体
+// 会话；单靠渲染端清 `navigator.mediaSession.metadata` 是清不掉的，结果系统
+// 里会同时出现两张卡片（本项目原生 SMTC + Chromium 的）。
+//
+// 但只有原生模块确实可加载时才关闭 Chromium 会话；否则（未编译 / ABI 不匹配）
+// 保留它作为回退，避免原生探测失败后系统媒体卡片整次运行空白（#147）。
+// 必须在 app ready 之前调用才生效。
+if (canLoadNativeMedia()) {
+  app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling,MediaSessionService')
+} else {
+  console.warn('[emi] 原生媒体模块不可用，保留 Chromium 媒体会话作为回退')
+}
+
 // 注册自定义协议
 if (process.defaultApp) {
   if (process.argv.length >= 2) {
     app.setAsDefaultProtocolClient('cerumusic', process.execPath, [path.resolve(process.argv[1])])
+    app.setAsDefaultProtocolClient('ceru', process.execPath, [path.resolve(process.argv[1])])
   }
 } else {
   app.setAsDefaultProtocolClient('cerumusic')
+  app.setAsDefaultProtocolClient('ceru')
 }
 
 // 获取单实例锁
@@ -150,20 +204,9 @@ if (!gotTheLock) {
 } else {
   // 当第二个实例尝试启动时，聚焦到第一个实例的窗口
   app.on('second-instance', (_event, argv) => {
-    // 如果有窗口存在，聚焦到该窗口
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      if (!mainWindow.isVisible()) mainWindow.show()
-      mainWindow.focus()
-    }
-    const argPath = argv?.find((a) => /\.(cmpl|cpl)$/i.test(a))
-    if (argPath) queueOpenPlaylist(argPath)
-
-    // 处理 Deep Link (Windows/Linux)
-    const protocolUrl = argv?.find((arg) => arg.startsWith('cerumusic://'))
-    if (protocolUrl && mainWindow) {
-      deepLinkRouter.match(mainWindow, protocolUrl)
-    }
+    // 如果有窗口存在，聚焦到该窗口；若已销毁则安全重建
+    showOrRecreateMainWindow(mainWindow, () => createWindow())
+    handleExternalArguments(argv.slice(process.defaultApp ? 2 : 1))
   })
 }
 
@@ -217,10 +260,7 @@ function updateTrayMenu(): void {
     {
       label: '显示主窗口',
       click: () => {
-        if (mainWindow) {
-          mainWindow.show()
-          mainWindow.focus()
-        }
+        showOrRecreateMainWindow(mainWindow, () => createWindow())
       }
     },
     { type: 'separator' },
@@ -279,13 +319,7 @@ function setupTray(): void {
       tray?.popUpContextMenu()
       return
     }
-    if (!mainWindow) return
-    if (mainWindow.isVisible()) {
-      mainWindow.hide()
-    } else {
-      mainWindow.show()
-      mainWindow.focus()
-    }
+    toggleMainWindowFromTray(mainWindow, () => createWindow())
   })
 
   // 防重复注册 IPC 监听（仅注册一次）
@@ -301,7 +335,7 @@ function setupTray(): void {
   }
 
   if (!g.__ceru_tray_before_quit_bound__) {
-    app.once('before-quit', () => {
+    app.once('will-quit', () => {
       menuBarLyric.onEnabledChange(null)
       menuBarLyric.setTray(null)
       // macOS: 不要 destroy 托盘 —— 让 AppKit 在进程退出时自然销毁 NSStatusItem,
@@ -325,7 +359,14 @@ function setupTray(): void {
  * @param {BrowserWindow} win - 要更新的窗口实例
  */
 function updateWindowMaxLimits(win: BrowserWindow | null): void {
-  if (!win) return
+  if (!win || isAppFullScreen(win)) return
+
+  // Windows 最大化时外框会超出屏幕边缘；按屏幕宽度限制外框会裁掉内容区。
+  // 交给系统管理最大化/全屏，普通窗口仍由 resized 回调限制在工作区内。
+  if (process.platform === 'win32') {
+    win.setMaximumSize(0, 0)
+    return
+  }
 
   // 1. 获取窗口的当前边界 (bounds)
   const currentBounds: Rectangle = win.getBounds()
@@ -338,121 +379,46 @@ function updateWindowMaxLimits(win: BrowserWindow | null): void {
 
   // 4. 应用新的最大尺寸限制
   // 移除 maxWidth/maxHeight 上的硬限制，使其能够最大化到当前屏幕的尺寸。
-  // 注意：设置为 0, 0 意味着没有最小限制，我们只关注最大限制。
+  // 注意：设置为 0, 0 意味着没有最大尺寸限制。
   win.setMaximumSize(currentScreenWidth, currentScreenHeight)
 }
 
-/**
- * 网易云式窗口化全屏（borderless windowed fullscreen）。
- * 不走 OS 原生 setFullScreen（在 Windows 配合 titleBarStyle:'hidden' 会被 DWM 边框压缩 16px），
- * 改为：setBounds 到 display.bounds + alwaysOnTop 覆盖任务栏。
- * 进入前快照窗口状态，退出后完整还原。
- */
-const fsState = {
-  active: false,
-  bounds: null as Rectangle | null,
-  maxSize: null as { width: number; height: number } | null,
-  resizable: null as boolean | null,
-  movable: null as boolean | null,
-  alwaysOnTop: null as boolean | null,
-  wasMaximized: false
+// 原生全屏在 macOS 上异步完成；切换期间暂停窗口尺寸修正与保存。
+const fullscreenTransitions = new WeakSet<BrowserWindow>()
+// 保留原生事件确认的状态，供渲染端订阅和窗口切换期间使用。
+const fullscreenWindows = new WeakSet<BrowserWindow>()
+
+function isAppFullScreen(win: BrowserWindow): boolean {
+  return fullscreenTransitions.has(win) || fullscreenWindows.has(win) || win.isFullScreen()
 }
 
-function isWindowedFullScreenActive(): boolean {
-  return fsState.active
-}
-
-function enterWindowedFullScreen(win: BrowserWindow): void {
-  if (fsState.active) return
-
-  fsState.wasMaximized = win.isMaximized()
-  if (fsState.wasMaximized) win.unmaximize()
-
-  fsState.bounds = win.getBounds()
-  const [maxW, maxH] = win.getMaximumSize()
-  fsState.maxSize = { width: maxW, height: maxH }
-  fsState.resizable = win.isResizable()
-  fsState.movable = win.isMovable()
-  fsState.alwaysOnTop = win.isAlwaysOnTop()
-
-  // 必须先置 active：setBounds 会立刻触发 resized 事件，guard 才能跳过
-  fsState.active = true
-
-  win.setMaximumSize(0, 0)
-  win.setResizable(false)
-  win.setMovable(false)
-  const display = screen.getDisplayMatching(fsState.bounds)
-  win.setBounds(display.bounds)
-  win.setAlwaysOnTop(true) // 盖住任务栏
-
-  win.webContents.send('app-fullscreen-changed', true)
-}
-
-function exitWindowedFullScreen(win: BrowserWindow): void {
-  if (!fsState.active) return
-
-  // 先把 active 置 false 之前，先调用 setBounds 等会触发 resized；
-  // 这里反过来：先恢复，最后再置 false，避免 resized 中途看到 active=false 误处理
-  win.setAlwaysOnTop(fsState.alwaysOnTop ?? false)
-  win.setMovable(fsState.movable ?? true)
-  win.setResizable(fsState.resizable ?? true)
-  if (fsState.maxSize) {
-    win.setMaximumSize(fsState.maxSize.width, fsState.maxSize.height)
+function setAppFullScreen(win: BrowserWindow, fullscreen: boolean): void {
+  if (win.isDestroyed() || fullscreenTransitions.has(win) || isAppFullScreen(win) === fullscreen) {
+    return
   }
-  if (fsState.bounds) win.setBounds(fsState.bounds)
-
-  fsState.active = false
-
-  if (fsState.wasMaximized) win.maximize()
-
-  fsState.bounds = null
-  fsState.maxSize = null
-  fsState.resizable = null
-  fsState.movable = null
-  fsState.alwaysOnTop = null
-  fsState.wasMaximized = false
-
-  win.webContents.send('app-fullscreen-changed', false)
+  fullscreenTransitions.add(win)
+  if (fullscreen) win.setMaximumSize(0, 0)
+  win.setFullScreen(fullscreen)
 }
 
 function toggleAppFullScreen(win: BrowserWindow | null): void {
   if (!win) return
-  if (fsState.active) exitWindowedFullScreen(win)
-  else enterWindowedFullScreen(win)
+  setAppFullScreen(win, !isAppFullScreen(win))
 }
 
 import { downloadManager } from './services/DownloadManager'
 import pluginService from './services/plugin/index'
-import musicSdkService from './services/musicSdk/service'
+import { readSurfaceDocument } from './services/plugin/webDrawer'
+import { bindWindowLifecycle, bindSystemLifecycle, createQuitGate } from './services/plugin/lifecycle'
+import musicSdkService, { resolveDownloadUrl } from './services/musicSdk/service'
 import { musicCacheService } from './services/musicCache'
+import { normalizeLyricFormat } from '@common/lyricFormats'
+import { applyPlaybackRequestHeaders } from './services/plugin/playbackRequests'
+import { pluginMedia } from './services/plugin/media/mediaProtocol'
 
 function setupDownloadManager() {
   // Setup URL Fetcher for lazy loading
-  downloadManager.setUrlFetcher(async (task) => {
-    if (!task.pluginId || !task.songInfo || !task.quality) {
-      throw new Error('Task missing required info for fetching URL')
-    }
-
-    const usePlugin = pluginService.getPluginById(task.pluginId)
-    if (!usePlugin) throw new Error('Plugin not found')
-
-    const source = task.songInfo.source
-    const songId = `${task.songInfo.name}-${task.songInfo.singer}-${source}-${task.quality}`
-
-    // Check cache
-    const cachedUrl = await musicCacheService.getCachedMusicUrl(songId)
-    if (cachedUrl) return cachedUrl
-
-    // Fetch from plugin
-    const originalUrl = await usePlugin.getMusicUrl(source, task.songInfo, task.quality)
-    if (typeof originalUrl === 'object')
-      throw new Error('Failed to get URL: ' + JSON.stringify(originalUrl))
-
-    // Cache result
-    musicCacheService.cacheMusic(songId, originalUrl).catch(console.error)
-
-    return originalUrl
-  })
+  downloadManager.setUrlFetcher(resolveDownloadUrl)
 
   // Setup Lyric Fetcher for lazy loading
   downloadManager.setLyricFetcher(async (task) => {
@@ -461,60 +427,24 @@ function setupDownloadManager() {
     }
 
     const source = task.songInfo.source
-    const songIdBase = `${task.songInfo.name}-${task.songInfo.singer}-${source}`
-    const preferWordByWord = task.tagWriteOptions?.lyricFormat === 'word-by-word'
-    const cacheKey = `${songIdBase}:${preferWordByWord ? 'word' : 'lrc'}`
-
-    // Check cache
-    const cachedLyric = await musicCacheService.getCachedLyric(cacheKey)
-    if (cachedLyric) return cachedLyric
-
-    let lyric: string | null = null
-
-    // 2. Fallback to built-in SDK if no lyric found yet and source is supported
-    if (!lyric && ['wy', 'kw', 'tx', 'mg', 'kg'].includes(source)) {
-      try {
-        const api = musicSdkService(source)
-        const result = await api.getLyric({
-          songInfo: task.songInfo,
-          useFormat: task.tagWriteOptions?.lyricFormat || 'lrc'
-        })
-
-        if (result && !result.error) {
-          if (typeof result === 'string') {
-            lyric = result
-          } else {
-            const cr = (result as any).crlyric || (result as any).cr_lyric || null
-            const std = (result as any).lyric || (result as any).lrc || null
-            if (preferWordByWord) {
-              lyric = (cr as any) || (std as any) || null
-            } else {
-              lyric = (std as any) || (cr as any) || null
-            }
-            // 若同时拿到两种格式，分别缓存以便下次命中正确偏好
-            if (cr && typeof cr === 'string') {
-              const wordKey = `${songIdBase}:word`
-              musicCacheService.cacheLyric(wordKey, cr as string).catch(() => {})
-            }
-            if (std && typeof std === 'string') {
-              const lrcKey = `${songIdBase}:lrc`
-              musicCacheService.cacheLyric(lrcKey, std as string).catch(() => {})
-            }
-          }
-        } else if (result && (result as any).error) {
-          console.warn(`Built-in SDK getLyric error for ${source}:`, (result as any).error)
-        }
-      } catch (error) {
-        console.warn(`Built-in SDK getLyric exception for ${source}:`, error)
-      }
+    const format = normalizeLyricFormat(task.tagWriteOptions?.lyricFormat)
+    if (!format) throw new Error('不支持的歌词导出格式')
+    // 与播放共用同一个歌曲 key（不含 connectionId），仅额外按导出格式区分
+    // 当存在歌词拦截/转换插件时跳过导出缓存，确保下载歌词实时跟随插件规则
+    const bypassExportCache = interceptsLyrics()
+    const cacheKey =
+      'lyric-export-v2:' + musicCacheService.songCacheKey(task.songInfo) + ':' + format
+    if (!bypassExportCache) {
+      const cachedLyric = await musicCacheService.getCachedLyric(cacheKey)
+      if (cachedLyric) return cachedLyric
     }
-
-    if (lyric && typeof lyric === 'object') {
-      throw new Error('Failed to get lyric: ' + JSON.stringify(lyric))
-    }
-
-    // Cache result（按偏好维度区分缓存键）
-    if (lyric) {
+    const result = await musicSdkService(source).getLyric({
+      songInfo: task.songInfo,
+      useFormat: format
+    })
+    if (result?.error) throw new Error(result.error)
+    const lyric = typeof result === 'string' && result ? result : null
+    if (lyric && !bypassExportCache) {
       musicCacheService.cacheLyric(cacheKey, lyric).catch(console.error)
     }
 
@@ -591,18 +521,27 @@ function createWindow(): void {
     minWidth: 1100,
     minHeight: 670,
     show: false,
+    // 首帧底色跟随系统深浅色，避免深色模式下窗口显示前的白底（首帧白闪）
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#242424' : '#ffffff',
     center: !savedBounds, // 如果有保存的位置，则不居中
     autoHideMenuBar: true,
     titleBarStyle: 'hidden' as const,
+    // 保留 Windows 原生边框，以支持 Win11 圆角、阴影和边缘缩放。
+    roundedCorners: true,
     ...(process.platform === 'linux' ? { icon } : {}),
     icon: path.join(__dirname, '../../resources/logo.ico'),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
-      webSecurity: false,
-      nodeIntegration: true,
-      contextIsolation: false,
-      backgroundThrottling: false
+      additionalArguments: [rendererEntryArgument()],
+      sandbox: true,
+      webSecurity: true,
+      nodeIntegration: false,
+      contextIsolation: true,
+      // 使用 Chromium 默认节流：窗口进入后台（最小化 / 隐藏到托盘 / 被完全遮挡）时
+      // 页面会正确进入 hidden 状态并停止出帧，显著降低后台 CPU/GPU 占用。
+      // 前台不受影响；后台所需功能（进度保存 / SMTC / 桌面歌词推送等）均已改为
+      // 不依赖 rAF 的实现，可安全容忍后台节流。
+      backgroundThrottling: true
     }
   } as BrowserWindowConstructorOptions
 
@@ -613,9 +552,55 @@ function createWindow(): void {
 
   // Create the browser window.
   mainWindow = new BrowserWindow(defaultOptions)
+  // 以 Electron 原生事件同步 UI，包括系统触发的全屏切换。
+  const win = mainWindow
+  bindWindowLifecycle(win, (name, ...args) => { void pluginService.publishLifecycle(name, ...args) })
+  win.on('enter-full-screen', () => {
+    fullscreenWindows.add(win)
+    win.setMaximumSize(0, 0)
+    fullscreenTransitions.delete(win)
+    win.webContents.send('app-fullscreen-changed', true)
+  })
+  win.on('leave-full-screen', () => {
+    fullscreenWindows.delete(win)
+    fullscreenTransitions.delete(win)
+    updateWindowMaxLimits(win)
+    win.webContents.send('app-fullscreen-changed', false)
+  })
+  bindPluginUIWindow(mainWindow)
   if (process.platform == 'darwin') mainWindow.setWindowButtonVisibility(false)
 
   initHotkeyService(mainWindow)
+
+  // 窗口后台状态广播：最小化 / 隐藏到托盘时通知渲染进程暂停高开销渲染。
+  // 渲染层不依赖 document.visibilityState 判断托盘场景（win.hide() 不一定触发
+  // visibility 变化），状态以本广播为准。
+  let lastWindowBackground: boolean | null = null
+  const broadcastWindowBackgroundState = (): void => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    const isBackground = !mainWindow.isVisible() || mainWindow.isMinimized()
+    if (isBackground === lastWindowBackground) return
+    lastWindowBackground = isBackground
+    console.log(
+      `[window-bg] background=${isBackground} visible=${mainWindow.isVisible()} minimized=${mainWindow.isMinimized()}`
+    )
+    try {
+      mainWindow.webContents.send('app-window-background', isBackground)
+    } catch {}
+  }
+  win.on('minimize', broadcastWindowBackgroundState)
+  win.on('restore', broadcastWindowBackgroundState)
+  win.on('show', broadcastWindowBackgroundState)
+  win.on('hide', broadcastWindowBackgroundState)
+  // 低频轮询兜底：部分路径（外部 Win32 调用、系统快捷键等）可能不触发上述事件，
+  // 400ms 轮询确保窗口状态变化一定会被广播（状态未变化时零开销）。
+  const windowBackgroundPoll = setInterval(broadcastWindowBackgroundState, 400)
+  win.once('closed', () => {
+    clearInterval(windowBackgroundPoll)
+    if (mainWindow === win) {
+      mainWindow = null
+    }
+  })
 
   // 注册生产环境调试快捷键 Ctrl+S+F11
   let isSPressed = false
@@ -631,20 +616,20 @@ function createWindow(): void {
         mainWindow?.webContents.openDevTools()
       }
     }
-    // F11 切换窗口化全屏
+    // F11 切换原生全屏
     if (input.key === 'F11' && input.type === 'keyDown') {
       event.preventDefault()
-      toggleAppFullScreen(mainWindow)
+      if (!input.isAutoRepeat) toggleAppFullScreen(mainWindow)
     }
-    // ESC 退出窗口化全屏
+    // ESC 退出原生全屏
     if (
       input.key === 'Escape' &&
       input.type === 'keyDown' &&
-      isWindowedFullScreenActive() &&
-      mainWindow
+      mainWindow &&
+      isAppFullScreen(mainWindow)
     ) {
       event.preventDefault()
-      exitWindowedFullScreen(mainWindow)
+      setAppFullScreen(mainWindow, false)
     }
   })
   mainWindow.on('blur', () => {
@@ -653,11 +638,11 @@ function createWindow(): void {
 
   // ⚠️ 关键修改 2: 监听 'moved' 事件，动态更新最大尺寸
   mainWindow.on('moved', () => {
-    if (isWindowedFullScreenActive()) return
+    if (!mainWindow || isAppFullScreen(mainWindow)) return
     // 当窗口移动时，确保最大尺寸限制随屏幕变化
     updateWindowMaxLimits(mainWindow)
 
-    if (mainWindow && !mainWindow.isMaximized() && !mainWindow.isFullScreen()) {
+    if (mainWindow && !mainWindow.isMaximized() && !isAppFullScreen(mainWindow)) {
       const bounds = mainWindow.getBounds()
       configManager.saveWindowBounds(bounds)
     }
@@ -667,8 +652,9 @@ function createWindow(): void {
   updateWindowMaxLimits(mainWindow)
 
   mainWindow.on('resized', () => {
-    if (isWindowedFullScreenActive()) return
-    if (mainWindow && !mainWindow.isMaximized() && !mainWindow.isFullScreen()) {
+    if (!mainWindow || isAppFullScreen(mainWindow)) return
+    updateWindowMaxLimits(mainWindow)
+    if (mainWindow && !mainWindow.isMaximized() && !isAppFullScreen(mainWindow)) {
       const bounds = mainWindow.getBounds()
 
       // 获取当前屏幕尺寸 (已在文件顶部导入 screen，无需 require)
@@ -700,7 +686,8 @@ function createWindow(): void {
   })
 
   mainWindow.on('ready-to-show', () => {
-    mainWindow?.show()
+    win.show()
+    pluginService.markAppReady('window')
     // Windows 任务栏缩略图工具栏 —— 必须在窗口可见后调用 setThumbarButtons 才生效
     // (Electron 文档: thumbar buttons only visible while the window is showing)
     // 非 win32 内部 no-op
@@ -717,23 +704,34 @@ function createWindow(): void {
     toggleAppFullScreen(mainWindow)
   })
 
-  // IPC：window-maximize 在我方全屏期间需要先退出再最大化
+  // 新挂载的组件主动读取状态，避免错过已经发生的全屏事件。
+  ipcMain.removeAllListeners('window:request-fullscreen-state')
+  ipcMain.on('window:request-fullscreen-state', (event) => {
+    event.reply(
+      'app-fullscreen-changed',
+      mainWindow && !mainWindow.isDestroyed() ? isAppFullScreen(mainWindow) : false
+    )
+  })
+
+  // IPC：全屏期间点击最大化按钮先恢复窗口模式
   ipcMain.removeAllListeners('app-maximize-internal')
   ipcMain.on('app-maximize-internal', () => {
-    if (!mainWindow) return
-    if (isWindowedFullScreenActive()) {
-      exitWindowedFullScreen(mainWindow)
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    if (isAppFullScreen(mainWindow)) {
+      setAppFullScreen(mainWindow, false)
       return
     }
     if (mainWindow.isMaximized()) mainWindow.unmaximize()
     else mainWindow.maximize()
   })
 
-  // 拦截 Logto 认证请求，使用系统浏览器打开
+  // 拦截外部网页导航请求（Logto 认证、分享链接、博客等），统一使用系统浏览器打开，避免主窗口被覆盖
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (url.includes('auth.shiqianjiang.cn')) {
+    const devRendererUrl = process.env['ELECTRON_RENDERER_URL']
+    if (devRendererUrl && url.startsWith(devRendererUrl)) return
+    if (url.startsWith('http://') || url.startsWith('https://')) {
       event.preventDefault()
-      shell.openExternal(url)
+      void shell.openExternal(url)
     }
   })
 
@@ -744,8 +742,21 @@ function createWindow(): void {
 
   InitEventServices(mainWindow)
   initPluginNotice(mainWindow)
-  // 设置背景节流
-  mainWindow.webContents.setBackgroundThrottling(false)
+  // 背景节流保持 Chromium 默认行为（webPreferences 中未禁用）：窗口后台时自动停帧；
+  // 渲染层的组件级降载依赖 app-window-background 广播，与此独立。
+
+  // 渲染层首拉窗口后台状态（事件推送之外的一次性查询兜底）
+  ipcMain.removeHandler('app:get-window-background')
+  ipcMain.handle('app:get-window-background', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false
+    return !mainWindow.isVisible() || mainWindow.isMinimized()
+  })
+
+  // [诊断] 渲染层回声：验证窗口后台信号是否送达渲染层（排查托盘降载用，定位后可移除）
+  ipcMain.removeAllListeners('app-window-background-ack')
+  ipcMain.on('app-window-background-ack', (_event, payload) => {
+    console.log('[window-bg-ack]', JSON.stringify(payload))
+  })
 
   // === 窗口标题 / 任务栏-Dock 进度条 IPC ===
   // 启动时 BrowserWindow 默认 title 来自 index.html 的 <title> 或 productName,
@@ -783,6 +794,15 @@ function createWindow(): void {
     }
   )
 
+  // 系统媒体控件原生集成（SMTC / MPRIS / NowPlayingInfoCenter）必须在渲染进程
+  // 加载前初始化：渲染端挂载即会探测 `emi:is-available`，晚于页面加载会命中
+  // “No handler registered” 启动竞态（#147）。初始化失败时内部自动降级。
+  try {
+    void nativeMediaService.init(win)
+  } catch (e) {
+    console.warn('[emi] init failed:', e)
+  }
+
   // HMR for renderer base on electron-vite cli.
   // Load the remote URL for development or the local html file for production.
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
@@ -801,7 +821,38 @@ registerAutoUpdateEvents()
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'ceru-plugin', privileges: { standard: true, secure: true } },
+  { scheme: 'ceru-media', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } },
+  { scheme: 'ceru-local', privileges: { standard: true, secure: true, stream: true } },
+  { scheme: 'ceru-cover', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }
+])
 app.whenReady().then(async () => {
+  const rendererUrl = is.dev && process.env.ELECTRON_RENDERER_URL
+  const rendererOrigin = rendererUrl ? new URL(rendererUrl).origin : undefined
+  protocol.handle('ceru-media', request => pluginMedia.handle(request, rendererOrigin))
+  app.once('will-quit', () => pluginMedia.dispose())
+  protocol.handle('ceru-local', openLocalMedia)
+  protocol.handle('ceru-plugin', readSurfaceDocument)
+  protocol.handle('ceru-cover', createCoverHandler(url => musicCacheService.resolveCoverUrl(url), is.dev ? process.env.ELECTRON_RENDERER_URL : undefined))
+  // 尽早挂上跨域放宽 —— 首屏的通知卡片 / 插件 iframe 就要用(详见 services/iframeEmbed)
+  allowCrossOriginEmbeds()
+  // 网络代理:在任何网络请求之前应用(未配置过时默认直连,不走系统代理)
+  registerProxyAuthentication()
+  try {
+    await initNetworkProxyConfig()
+  } catch (error) {
+    console.warn('[network] 初始化网络代理失败:', error)
+  }
+  // “信任系统证书”（默认关闭）：开启后 Node 侧 TLS 信任系统证书库，
+  // 用于兼容 Reqable / Charles 等抓包代理的 HTTPS 解密。对所有新建连接生效。
+  try {
+    if (configManager.get<boolean>(TRUST_SYSTEM_CA_KEY, false)) {
+      applyTrustSystemCertificates(true)
+    }
+  } catch (error) {
+    console.warn('[system-ca] 初始化系统证书信任失败:', error)
+  }
   // 清理上次安装残留的安装包（仅限临时目录）
   try {
     await cleanupDownloadedInstallers()
@@ -817,6 +868,10 @@ app.whenReady().then(async () => {
     app.setAppUserModelId(AUMID)
     // 设置应用程序名称
     app.setName('澜音')
+    // SMTC 卡片的应用名来自 Shell 的应用清单（Get-StartApps），而进清单的前提
+    // 是开始菜单里有匹配 AUMID 的快捷方式。dev 模式没有安装器建的快捷方式，
+    // 所以这里主动补一个（打包版会因已存在而跳过）。
+    registerWindowsAumid(AUMID)
   }
 
   // Default open or close DevTools by F12 in development
@@ -826,9 +881,10 @@ app.whenReady().then(async () => {
     optimizer.watchWindowShortcuts(window)
   })
 
-  // 拦截 Ctrl+W 和 Alt+F4，模拟点击关闭按钮行为（最小化到托盘或显示关闭对话框）
+  // 拦截主窗口 Ctrl+W 和 Alt+F4，模拟点击关闭按钮行为（最小化到托盘或显示关闭对话框）
   app.on('browser-window-created', (_, window) => {
     window.webContents.on('before-input-event', (event, input) => {
+      if (!isMainWindowWebContents(window.webContents)) return
       const isCtrlW = input.type === 'keyDown' && input.control && input.key.toLowerCase() === 'w'
       const isAltF4 = input.type === 'keyDown' && input.alt && input.key.toLowerCase() === 'f4'
       if (isCtrlW || isAltF4) {
@@ -838,6 +894,9 @@ app.whenReady().then(async () => {
       }
     })
   })
+
+  const releaseLifecycle = bindSystemLifecycle(powerMonitor, nativeTheme, (name, ...args) => { void pluginService.publishLifecycle(name, ...args) })
+  app.once('will-quit', releaseLifecycle)
 
   // Initialize plugins before starting download manager
   try {
@@ -853,38 +912,42 @@ app.whenReady().then(async () => {
   // 系统音频采集 - 媒体权限授权流程
   // 渲染端必须先调用 system-audio:prepare-capture 拿一次性令牌，否则 PermissionRequest 会被拒
   const mainSession = session.defaultSession
-  mainSession.setPermissionCheckHandler((webContents, permission) => {
+  mainSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    if (requestingOrigin.startsWith('ceru-plugin:')) return false
     if (permission === 'media') {
       if (!webContents || !isMainWindowWebContents(webContents)) {
         return false
       }
-      return true
+      return hasMediaPermissionGrant(webContents.id)
     }
     return true
   })
-  mainSession.setPermissionRequestHandler((webContents, permission, callback) => {
+  mainSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    if (details.requestingUrl.startsWith('ceru-plugin:')) return callback(false)
     if (permission === 'media') {
       if (!webContents || !isMainWindowWebContents(webContents)) {
         callback(false)
         return
       }
-      callback(true)
+      callback(consumeMediaPermissionGrant(webContents.id))
       return
     }
     callback(true)
   })
 
-  // GitCode 防盗链：去掉对 gitcode.com 请求的 Referer
+  // Plugins may declare headers for an exact, short-lived media URL. The values
+  // stay in the main process and are never exposed to the renderer. Images use
+  // no referrer by default so CDNs do not reject the application's page origin.
   session.defaultSession.webRequest.onBeforeSendHeaders(
     { urls: ['*://*/*'] },
     (details, callback) => {
-      const referer = details.requestHeaders['Referer'] || details.requestHeaders['referer']
-      const baseUrl = new URL(details.url).origin
-      if (referer) {
-        details.requestHeaders['Referer'] = baseUrl
-        details.requestHeaders['referer'] = baseUrl
-      }
-      callback({ requestHeaders: details.requestHeaders })
+      callback({
+        requestHeaders: applyPlaybackRequestHeaders(
+          details.url,
+          details.requestHeaders,
+          details.resourceType
+        )
+      })
     }
   )
 
@@ -901,14 +964,21 @@ app.whenReady().then(async () => {
 
   // 注册插件禁用处理器：插件因崩溃次数过多被永久禁用时通知渲染进程
   pluginService.setDisabledHandler((pluginId, reason) => {
+    void pluginService.setPluginEnabled(pluginId, false).catch((error) => {
+      console.warn(`保存插件 ${pluginId} 的停用状态失败:`, error)
+    })
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('plugin-disabled', { pluginId, reason })
     }
   })
 
-  // 应用退出前销毁所有插件 worker，避免 worker 阻塞主进程退出
-  app.on('before-quit', () => {
+  // 应用退出前静默 UI 变更广播并销毁所有插件 worker，避免退出期间触发冗余渲染端 IPC 竞态
+  app.on('before-quit', () => setPluginUISuppressed(true))
+  app.on('before-quit', createQuitGate(signal => pluginService.beforeQuit(signal), () => app.quit()))
+  app.once('will-quit', () => {
     pluginService.disposeAll().catch(() => {})
+    // 把防抖中的缓存命中计数立即落盘，避免重启后淘汰依据丢失
+    musicCacheService.flushCacheIndex().catch(() => {})
   })
 
   // 仅在主进程初始化一次托盘
@@ -927,16 +997,7 @@ app.whenReady().then(async () => {
     initAutoUpdateForWindow(mainWindow)
     lyricWindow.create()
     initLyricIpc(mainWindow)
-    const startArg = process.argv?.find((a) => /\.(cmpl|cpl)$/i.test(a))
-    if (startArg) queueOpenPlaylist(startArg)
-    // 冷启动 deep-link（Windows / Linux）：进程参数中包含 cerumusic:// 协议链接
-    const startProtocolUrl = process.argv?.find(
-      (a) => typeof a === 'string' && a.startsWith('cerumusic://')
-    )
-    if (startProtocolUrl) {
-      console.log('[deep-link] 冷启动检测到协议链接:', startProtocolUrl)
-      deepLinkRouter.match(mainWindow, startProtocolUrl)
-    }
+    handleExternalArguments(process.argv.slice(process.defaultApp ? 2 : 1))
     mainWindow.webContents.on('did-finish-load', () => {
       // 页面加载完成后分发并清空队列
       pendingPlaylistFiles.forEach((p) => mainWindow!.webContents.send('open-playlist-file', p))
@@ -947,28 +1008,24 @@ app.whenReady().then(async () => {
   app.on('activate', function () {
     // On macOS it's common to re-create a window in the app when the
     // dock icon is clicked and there are no other windows open.
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow()
-    } else if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      if (!mainWindow.isVisible()) mainWindow.show()
-      mainWindow.focus()
-    }
+    showOrRecreateMainWindow(mainWindow, () => createWindow())
   })
 })
 
 // macOS 双击文件打开
 app.on('open-file', (event, filePath) => {
   event.preventDefault()
-  queueOpenPlaylist(filePath)
+  if (/\.js$/i.test(filePath)) queueOpenPlugin(filePath)
+  else queueOpenPlaylist(filePath)
 })
 
 // macOS Deep Link
 app.on('open-url', (event, url) => {
   event.preventDefault()
-  if (mainWindow) {
+  if (accountOAuthCallbacks.accept(url)) return
+  if (mainWindow && !mainWindow.isDestroyed()) {
     deepLinkRouter.match(mainWindow, url)
-  }
+  } else bufferEarlyDeepLink(url)
 })
 
 // 读取文件内容供渲染层解析
@@ -988,31 +1045,51 @@ ipcMain.handle('get-pending-open-playlist-files', async () => {
   return list
 })
 
-// 查询并清空待处理的分享 DeepLink id 队列（冷启动 / 启动页阶段缓冲的事件）
-ipcMain.handle('get-pending-share-ids', async () => {
-  return consumePendingShareIds()
-})
-
-// 查询并清空待处理的歌单分享 DeepLink id 队列
-ipcMain.handle('get-pending-playlist-share-ids', async () => {
-  return consumePendingPlaylistShareIds()
-})
-
-// 查询并清空待处理的一起听 DeepLink code 队列
-ipcMain.handle('get-pending-lt-codes', async () => {
-  return consumePendingLtCodes()
+ipcMain.handle('deeplink:pending', () => getPendingDeepLinks())
+ipcMain.handle('deeplink:ack', (_event, sequence: number) => {
+  if (Number.isSafeInteger(sequence)) acknowledgeDeepLink(sequence)
 })
 
 /* 主进程剪贴板读取 —— 比 renderer 的 navigator.clipboard.readText() 更可靠:
  *  - 无需窗口焦点 / 用户手势
  *  - 不受 Permissions Policy / 浏览器异步权限提示影响
- *  - Electron 的 clipboard 模块同步读取系统剪贴板,直接返回纯文本 */
+ *  - Electron 44 的 clipboard 模块异步读取系统剪贴板 */
 ipcMain.handle('clipboard:read-text', async () => {
   try {
-    return clipboard.readText() || ''
+    return (await clipboard.readText()) || ''
   } catch (e) {
     console.warn('clipboard:read-text failed', e)
     return ''
+  }
+})
+
+/* 系统通知 —— 面向渲染端的最小通道(目前用于全局快捷键触发的操作反馈)。
+ * 只在窗口不聚焦时才有意义,但这里不替调用方判断:由渲染端决定是否发。
+ * 返回 false 表示当前平台不支持系统通知,调用方可据此回退。 */
+ipcMain.handle('system-notification:show', (_event, title: unknown, body: unknown) => {
+  if (typeof title !== 'string' || !title.trim() || title.length > 120) return false
+  if (typeof body !== 'string' || body.length > 512) return false
+  if (!Notification.isSupported()) return false
+  try {
+    new Notification({ title, body, silent: false }).show()
+    return true
+  } catch (e) {
+    console.warn('system-notification:show failed', e)
+    return false
+  }
+})
+
+/* 打开日志目录 —— 路径由主进程决定(app.getPath('logs')),renderer 不拼路径。
+ * 目录不存在时先创建,避免用户看到"文件不存在"的系统报错。 */
+ipcMain.handle('app:open-logs-directory', async () => {
+  try {
+    const dir = app.getPath('logs')
+    await fs.promises.mkdir(dir, { recursive: true })
+    const error = await shell.openPath(dir)
+    return error ? { success: false, message: error } : { success: true, path: dir }
+  } catch (e: any) {
+    console.warn('app:open-logs-directory failed', e)
+    return { success: false, message: e?.message || String(e) }
   }
 })
 

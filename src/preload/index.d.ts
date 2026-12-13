@@ -7,7 +7,22 @@ import type {
   HotkeyStatus
 } from '../common/types/hotkeys'
 // 自定义 API 接口
+interface DevModeState {enabled:boolean;entries:{path:string;enabled:boolean;id?:string;runtime?:2|3;error?:string}[]}
 interface CustomAPI {
+  karaoke: import('../common/karaoke').KaraokeApi
+  musicDataRepair: {
+    inspect: () => Promise<any>
+    begin: (storage: Record<string, string | null>, restoreMissing: boolean) => Promise<any>
+    finish: () => Promise<void>
+    rollback: () => Promise<Record<string, string | null> | null>
+    rollbackComplete: () => Promise<void>
+    openBackup: () => Promise<void>
+  }
+  deepLinks: {
+    pending: () => Promise<import('../common/types/deepLink').QueuedDeepLink[]>
+    acknowledge: (sequence: number) => Promise<void>
+    onChanged: (callback: () => void) => () => void
+  }
   autoUpdater: any
   minimize: () => void
   maximize: () => void
@@ -17,6 +32,9 @@ interface CustomAPI {
   show: () => void
   toggleFullscreen: () => void
   onFullscreenChanged: (callback: (isFullscreen: boolean) => void) => () => void
+  /** 窗口后台状态（最小化 / 隐藏到托盘） */
+  getWindowBackgroundState: () => Promise<boolean>
+  onWindowBackgroundChange: (callback: (isBackground: boolean) => void) => () => void
   onMusicCtrl: (callback: (event: Event, args: any) => void) => () => void
 
   music: {
@@ -25,14 +43,54 @@ interface CustomAPI {
       args: {
         source: any
       } & (MethodParams<T> extends object ? MethodParams<T> : { [key: string]: any })
-    ) => ReturnType<MainApi[T]>
+    ) => Promise<any>
     invoke: (channel: string, ...args: any[]) => Promise<any>
   }
 
   musicCache: {
-    getInfo: () => Promise<any>
-    clear: () => Promise
+    getInfo: () => Promise<{
+      count: number
+      size: number
+      sizeFormatted: string
+      maxBytes: number
+      maxFormatted: string
+      maxQuality: string
+      percent: number
+      breakdown: Array<{
+        key: 'audio' | 'cover' | 'lyric'
+        count: number
+        size: number
+        sizeFormatted: string
+        percent: number
+      }>
+      /** 按音质聚合（仅音频），用于设置页的扇形图 */
+      qualityBreakdown: Array<{
+        quality: string
+        count: number
+        size: number
+        sizeFormatted: string
+        percent: number
+      }>
+    }>
+    clear: () => Promise<{ success: boolean; message: string }>
     getSize: () => Promise<string>
+    getPolicy: () => Promise<{ maxBytes: number; maxQuality: string }>
+    setPolicy: (policy: {
+      maxBytes?: number
+      maxQuality?: string
+    }) => Promise<{ success: boolean; evicted?: number; freedBytes?: number; message?: string }>
+    enforceLimit: () => Promise<{
+      success: boolean
+      evicted?: number
+      freedBytes?: number
+      message?: string
+    }>
+    /** 读取已落盘的封面图片地址，未缓存返回 null */
+    getCoverFile: (songCacheKey: string) => Promise<string | null>
+    /** 把已下载的封面图片写入缓存，返回只读封面地址 */
+    putCoverFile: (songCacheKey: string, data: ArrayBuffer, ext: string) => Promise<string | null>
+    /** 清除某首歌的封面缓存（图片损坏时用） */
+    invalidateCoverFile: (songCacheKey: string) => Promise<{ success: boolean }>
   }
 
   // 下载管理
@@ -61,6 +119,7 @@ interface CustomAPI {
 
   // 歌单管理 API
   songList: {
+    replaceSongs: (id: string, songs: any[]) => Promise<{ success: boolean; error?: string }>
     // === 歌单管理 ===
     create: (
       name: string,
@@ -105,6 +164,24 @@ interface CustomAPI {
     onStreamEnd: (callback: (data: { streamId: string }) => void) => void
     onStreamError: (callback: (data: { streamId: string; error: string }) => void) => void
     removeStreamListeners: () => void
+    startDialogStream: (payload: {
+      streamId?: string
+      prompt: string
+      system?: string
+      temperature?: number
+      maxOutputChars?: number
+    }) => Promise<{ streamId: string; model: string }>
+    cancelDialogStream: (streamId: string) => Promise<{ ok: boolean }>
+    onDialogStreamEvent: (
+      callback: (event: {
+        streamId: string
+        type: 'start' | 'delta' | 'finish' | 'error'
+        delta?: string
+        text?: string
+        model?: string
+        error?: string
+      }) => void
+    ) => () => void
   }
 
   windowClose: {
@@ -115,10 +192,162 @@ interface CustomAPI {
   settings: {
     syncCloseToTray: (value: boolean) => void
     getCloseToTray: () => Promise<boolean>
+    getNetworkProxy: () => Promise<import('../main/services/networkProxy').NetworkProxyConfig>
+    setNetworkProxy: (
+      config: Partial<import('../main/services/networkProxy').NetworkProxyConfig>
+    ) => Promise<
+      | { success: true; config: import('../main/services/networkProxy').NetworkProxyConfig }
+      | { success: false; error: string }
+    >
+    testNetworkProxy: (
+      config: Partial<import('../main/services/networkProxy').NetworkProxyConfig>
+    ) => Promise<import('../main/services/networkProxy').NetworkProxyTestResult>
+    /** 信任系统证书（Node 侧 TLS，兼容抓包代理） */
+    getTrustSystemCertificates: () => Promise<{ enabled: boolean; supported: boolean }>
+    setTrustSystemCertificates: (value: boolean) => Promise<{ success: boolean; applied: boolean }>
   }
 
   // 插件管理API
   plugins: {
+    marketState: (refresh?: boolean) => Promise<import('@common/pluginMarket').MarketState>
+    marketReadme: (value: Pick<import('@common/pluginMarket').MarketEntry, 'id' | 'apiVersion' | 'sha256'>) => Promise<string>
+    marketPreferences: (value: import('@common/pluginMarket').MarketPreferences) => Promise<import('@common/pluginMarket').MarketState>
+    marketPreview: (key: string, value: import('@common/pluginMarket').MarketInstall) => Promise<import('@common/pluginMarket').MarketReview>
+    marketDismiss: (key: string) => Promise<void>
+    marketInstall: (key: string) => Promise<void>
+    marketQuickUpdate: (value: import('@common/pluginMarket').MarketInstall) => Promise<import('@common/pluginMarket').MarketQuickUpdateResult>
+    accountConnections: (pluginId:string,itemId:string,validate?:boolean) => Promise<{active:string|null;rows:{id:string;expired?:boolean;syncLikes?:boolean;summary:import('@shiqianjiang/ceru-plugin-sdk').AccountSummary}[]}>
+    accountLikes:(pluginId:string,itemId:string,connection:string,enabled:boolean,ref?:import('@shiqianjiang/ceru-plugin-sdk').ResourceRef)=>Promise<void>
+    accountCollection: (pluginId:string,itemId:string,capability:import('@shiqianjiang/ceru-plugin-sdk').AccountListCapability,connection:string,cursor?:string)=>Promise<import('@shiqianjiang/ceru-plugin-sdk').Page<import('@shiqianjiang/ceru-plugin-sdk').ContentEntity>>
+    cancelAccountQr: (pluginId:string,ticket:string) => Promise<void>
+    accountChange: (pluginId:string,itemId:string,action:'login'|'switch'|'logout',connection?:string,method?:'form'|'qrcode'|'oauth'|'browser') => Promise<boolean>
+    accountLogout: (pluginId: string, itemId: string) => Promise<void>
+    accountSummary: (
+      pluginId: string,
+      itemId: string
+    ) => Promise<import('@shiqianjiang/ceru-plugin-sdk').AccountSummary>
+    onAccountChanged: (callback: (event: { pluginId: string }) => void) => () => void
+    guestImport: (
+      pluginId: string,
+      adapterId: string,
+      url?: string
+    ) => Promise<import('@shiqianjiang/ceru-plugin-sdk').GuestInfo | null>
+    runtimeDiagnostics: (pluginId: string) => Promise<{ guests: import('@shiqianjiang/ceru-plugin-sdk').GuestInfo[]; calls: { time: number; method: string; origin?: string }[] }>
+    guestList: (pluginId: string) => Promise<import('@shiqianjiang/ceru-plugin-sdk').GuestInfo[]>
+    guestSelect: (pluginId: string, guestId: string | null) => Promise<void>
+    guestUpdate: (
+      pluginId: string,
+      guestId: string,
+      url: string
+    ) => Promise<import('@shiqianjiang/ceru-plugin-sdk').GuestInfo>
+    guestRemove: (pluginId: string, guestId: string) => Promise<void>
+    guestPermissions: (pluginId: string, guestId: string) => Promise<string[]>
+    guestSetPermissions: (pluginId: string, guestId: string, keys: string[]) => Promise<void>
+    hookControls: (change?:import('../common/pluginHookControls').HookControlChange) => Promise<import('../common/pluginHookControls').HookControls>
+    hookSnapshot: () => Promise<import('../common/pluginHookControls').HookSnapshot>
+    trackLike: (id:string,input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['track.like'],location:string) => Promise<{prevented:boolean;handledBy:string[]}>
+    playlistCreate: (id:string,input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['playlist.create']) => Promise<{prevented:boolean;handledBy:string[]}>
+    playlistDelete: (id:string,input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['playlist.delete']) => Promise<{prevented:boolean;handledBy:string[]}>
+    playlistExport: (id:string,input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['playlist.export']) => Promise<{prevented:boolean;handledBy:string[]}>
+    playlistImport: (id:string,input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['playlist.import']) => Promise<{prevented:boolean;handledBy:string[]}>
+    windowClose: (id:string,location:'titlebar'|'shortcut') => Promise<{prevented:boolean;handledBy:string[]}>
+    replayDownload: (token:string)=>Promise<unknown>
+    shareCreate: (id:string,input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['share.create'])=>Promise<{prevented:boolean;handledBy:string[];result:import('@shiqianjiang/ceru-plugin-sdk').ShareOperationResult|null}>
+    systemOperation: (id:string,name:import('@shiqianjiang/ceru-plugin-sdk').SystemOperationName,input:unknown)=>Promise<{prevented:boolean;handledBy:string[]}>
+    dispatchLink: (url:string)=>Promise<boolean>
+    playlistTracks: (id:string,name:'playlist.addTracks'|'playlist.removeTracks',input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['playlist.addTracks']) => Promise<{prevented:boolean;handledBy:string[]}>
+    searchQuery: (input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['search.query']) => Promise<string | null>
+    searchSuggest: (input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['search.suggest']) => Promise<string[]>
+    searchResults: (input:import('@shiqianjiang/ceru-plugin-sdk').OperationInputs['search.results']) => Promise<import('@shiqianjiang/ceru-plugin-sdk').SearchResultItem[]>
+    onHookNames: (callback:(snapshot:{revision:number;names:string[]})=>void) => () => void
+    runPlaybackOperation: (id:string,name:string,input:unknown,from?:string,system?:boolean) => Promise<{prevented:boolean;handledBy:string[]}>
+    onUI: (callback: (request: any) => void) => () => void
+    respondUI: (result: any) => Promise<any>
+    uiReady: (ready: boolean) => Promise<boolean>
+    guardRoute: (to: import('@shiqianjiang/ceru-plugin-sdk').PluginRoute, from: import('@shiqianjiang/ceru-plugin-sdk').PluginRoute | null, owner?:string) => Promise<{prevented:boolean;handledBy:string[];redirect:import('@shiqianjiang/ceru-plugin-sdk').PluginRoute|null}>
+    routeCompleted: (to: import('@shiqianjiang/ceru-plugin-sdk').PluginRoute, from: import('@shiqianjiang/ceru-plugin-sdk').PluginRoute | null) => Promise<void>
+    reportEnvironment: (online: boolean, locale: string) => Promise<void>
+    publishHostEvent: (event: string, value: unknown, pluginId?: string) => Promise<void>
+    onUICancel: (callback: (request: { id: string }) => void) => () => void
+    openSurface: (pluginId: string, surfaceId: string) => Promise<any>
+    skinChoice: (choice?: import('@common/pluginSkin').SkinChoice | null) => Promise<import('@common/pluginSkin').SkinPreferences>
+    regionChoice: (edit: import('@common/pluginSkin').RegionEdit) => Promise<import('@common/pluginSkin').SkinPreferences>
+    skinSetting: (edit: import('@common/pluginSkin').SkinSettingEdit) => Promise<import('@common/pluginSkin').SkinPreferences>
+    mountSurface: (
+      pluginId: string,
+      surfaceId: string,
+      slot?: string,
+      section?: import('@common/pluginPlaylistContext').PlaylistSectionContext,
+      region?: string,
+      slotContext?: import('@common/pluginSlotContext').SlotMountContext
+    ) => Promise<import('@common/pluginDrawer').PluginVisibleSession>
+    surfaceReady: (
+      pluginId: string,
+      surfaceId: string,
+      sessionId: string
+    ) => Promise<import('@shiqianjiang/ceru-plugin-sdk').JsonObject>
+    onSurfaceState: (
+      callback: (event: {
+        pluginId: string
+        sessionId: string
+        state?: import('@shiqianjiang/ceru-plugin-sdk').JsonObject
+        closed: boolean
+      }) => void
+    ) => () => void
+    surfaceAction: (
+      pluginId: string,
+      surfaceId: string,
+      sessionId: string,
+      action: string,
+      input: unknown
+    ) => Promise<any>
+    drawerAction: (
+      pluginId: string,
+      surfaceId: string,
+      sessionId: string,
+      index: number,
+      values: Record<string, unknown>
+    ) => Promise<import('@shiqianjiang/ceru-plugin-sdk').JsonObject>
+    closeDrawer: (pluginId: string, surfaceId: string, sessionId: string) => Promise<void>
+    strictMode:(enabled?:boolean)=>Promise<boolean>
+    devState:()=>Promise<DevModeState>
+    setDevMode:(enabled:boolean)=>Promise<DevModeState>
+    addDevFile:()=>Promise<DevModeState>
+    removeDevFile:(file:string)=>Promise<DevModeState>
+    onDevReloaded:(callback:()=>void)=>()=>void
+    musicSources: () => Promise<import('@shiqianjiang/ceru-plugin-sdk').MusicSource[]>
+    guardProviderSelection: (id:string, pluginId:string, providerId:string, source:string|null, provider:string|null) => Promise<boolean>
+    cancelProviderSelection: (id:string) => Promise<void>
+    evaluatePageVisibility: (pluginId: string, entryId: string, source: string | null, provider: string | null, kind?: 'page' | 'provider') => Promise<unknown>
+    contributions: () => Promise<any[]>
+    getPathForFile: (file: File) => string
+    queueExternalFile: (filePath: string) => Promise<{ sequence: number }>
+    prepareExternal: (sequence: number) => Promise<{
+      name: string
+      version: string
+      description: string
+      update: boolean
+      componentViews: boolean
+      formats: { value: string; label: string }[]
+    }>
+    commitExternal: (sequence: number, format?: string) => Promise<any>
+    discardExternal: (sequence: number) => Promise<void>
+    openPlaylistImportMenu: (pluginId: string, menuId: string) => Promise<unknown>
+    restoreEnabled: () => Promise<void>
+    setActive: (
+      pluginId: string | null
+    ) => Promise<{ success?: boolean; error?: string; viewError?: string }>
+    setProviderOwner: (source: string, pluginId: string | null) => Promise<boolean>
+    setCapabilityOwner: (
+      source: string,
+      capability: string,
+      pluginId: string | null
+    ) => Promise<boolean>
+    setEnabled: (pluginId: string, enabled: boolean) => Promise<any>
+    updateLocal: (pluginId: string) => Promise<any>
+    updateFromUrl: (pluginId: string, url: string) => Promise<any>
+    onChanged: (callback: (change?: any) => void) => () => void
+    importerTracks: (pluginId: string, importerId: string, input: any) => Promise<any>
     selectAndAddPlugin: (type: 'lx' | 'cr') => Promise<any>
     downloadAndAddPlugin: (url: string, type: 'lx' | 'cr', targetPluginId?: string) => Promise<any>
     uninstallPlugin(pluginId: string): ApiResult | PromiseLike<ApiResult>
@@ -126,6 +355,9 @@ interface CustomAPI {
     getPluginType: (pluginId: string) => Promise<any>
     getConfigSchema: (pluginId: string) => Promise<any>
     getConfig: (pluginId: string) => Promise<any>
+    getPermissions: (pluginId: string) => Promise<any>
+    getDescriptor: (pluginId: string) => Promise<any>
+    savePermissions: (pluginId: string, permissions: string[]) => Promise<any>
     saveConfig: (pluginId: string, config: Record<string, any>) => Promise<any>
     testConnection: (pluginId: string) => Promise<any>
     getPlaylists: (pluginId: string) => Promise<any>
@@ -139,6 +371,8 @@ interface CustomAPI {
     loadAllPlugins: () => Promise<any>
     getPluginLog: (pluginId: string) => Promise<any>
   }
+  ai: typeof import('./desktopApi').desktopApi.ai
+  agent: typeof import('./desktopApi').desktopApi.agent
   ping: (callback: Function<any>) => undefined
   pingService: {
     start: () => undefined
@@ -212,6 +446,8 @@ interface CustomAPI {
   }
 
   localMusic: {
+    readAnalysisAudio: (url: string) => Promise<ArrayBuffer | null>
+    getCoverBase64: (trackId: string) => Promise<string>
     [x: string]: any
     selectDirs: () => Promise<string[]>
     scan: (dirs: string[]) => Promise<any[]>
@@ -221,6 +457,13 @@ interface CustomAPI {
       tagWriteOptions: any
     ) => Promise<{ success: boolean; message?: string }>
     getLyric: (songmid: string) => Promise<string>
+    getTags: (
+      songmid: string,
+      includeLyrics?: boolean
+    ) => Promise<import('../common/types/localMusicMetadata').LocalMusicTags | null>
+    onTagsChanged: (
+      callback: (event: import('../common/types/localMusicMetadata').LocalMusicTagsChanged) => void
+    ) => () => void
     onScanProgress: (callback: (processed: number, total: number) => void) => void
     onScanFinished: (callback: (resList: any[]) => void) => void
     removeScanProgress: () => void
@@ -228,23 +471,42 @@ interface CustomAPI {
   }
 
   share: {
+    exportPlaylistResolver: (
+      sources: string[]
+    ) => Promise<{ code: string; md5: string; type: 'cr'; qualities: string[] }>
+    exportResolver: (
+      source: string,
+      song: any
+    ) => Promise<{
+      code: string
+      md5: string
+      type: 'cr'
+      pluginId: string
+      pluginName: string
+      qualities: string[]
+      musicInfo: Record<string, any>
+    }>
+    createDescriptor: (
+      source: string,
+      song: any
+    ) => Promise<{ id: string; url: string; template: string }>
+    readDescriptor: (id: string) => Promise<any>
     getPluginCodeAndMd5: (
       pluginId: string
     ) => Promise<{ code: string; md5: string; type: 'cr' | 'lx' } | { error: string }>
-    onShareOpen: (callback: (payload: { id: string }) => void) => () => void
-    onPlaylistShareOpen: (callback: (payload: { id: string }) => void) => () => void
-    getPending: () => Promise<string[]>
-    getPendingPlaylistShares: () => Promise<string[]>
-  }
-
-  listenTogether: {
-    onShareOpen: (callback: (payload: { code: string }) => void) => () => void
-    getPendingCodes: () => Promise<string[]>
   }
 
   clipboard: {
     readText: () => Promise<string>
   }
+
+  /** 系统级通知(操作系统通知中心);返回 false 表示平台不支持或参数无效 */
+  systemNotification: {
+    show: (title: string, body: string) => Promise<boolean>
+  }
+
+  /** 打开应用日志目录(主进程决定路径,不存在则先创建) */
+  openLogsDirectory: () => Promise<{ success: boolean; path?: string; message?: string }>
 
   systemAudio: {
     /** 必须先调用此方法获取一次性媒体采集授权（10s 过期、最多 4 次请求） */
@@ -252,11 +514,59 @@ interface CustomAPI {
     getDefaultScreenSourceId: () => Promise<string>
     getAllScreenSourceIds: () => Promise<string[]>
   }
+
+  /**
+   * 系统媒体控件原生集成 (SMTC / MPRIS / NowPlayingInfoCenter)。
+   *
+   * 与浏览器 mediaSession 的区别: 封面以原始字节交给系统,
+   * 所以系统卡片能显示高清封面。不可用时渲染端应回落到 mediaSession。
+   */
+  emi: {
+    isAvailable: () => Promise<boolean>
+    updateMetadata: (payload: {
+      songName: string
+      authorName: string
+      albumName: string
+      coverData?: Uint8Array | null
+      ncmId?: number | null
+      duration?: number | null
+    }) => void
+    updatePlaybackStatus: (status: 'Playing' | 'Paused') => void
+    updateTimeline: (payload: { currentTime: number; totalTime: number }) => void
+    updatePlaybackRate: (rate: number) => void
+    updatePlayMode: (payload: {
+      repeatMode: 'Track' | 'List' | 'None'
+      isShuffling: boolean
+    }) => void
+    onMediaEvent: (
+      callback: (event: {
+        type:
+          | 'Play'
+          | 'Pause'
+          | 'Stop'
+          | 'NextSong'
+          | 'PreviousSong'
+          | 'TogglePlayPause'
+          | 'ToggleShuffle'
+          | 'ToggleRepeat'
+          | 'SetRate'
+          | 'SetVolume'
+          | 'Seek'
+        positionMs?: number | null
+        rate?: number | null
+        volume?: number | null
+      }) => void
+    ) => () => void
+  }
+}
+
+export interface DesktopBridge {
+  electron: ElectronAPI
+  api: CustomAPI
 }
 
 declare global {
   interface Window {
-    electron: ElectronAPI
-    api: CustomAPI
+    ceruTakeDesktopBridge?: () => DesktopBridge | null
   }
 }

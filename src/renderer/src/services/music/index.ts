@@ -1,4 +1,6 @@
-import { LoadingPlugin, NotifyPlugin } from 'tdesign-vue-next'
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { LoadingPlugin } from 'tdesign-vue-next'
+import { NotifyPlugin } from '@renderer/plugin/notifications'
 
 import {
   ServiceNamesType,
@@ -91,7 +93,7 @@ async function request(
   }
 
   // ipc request music service
-  const musicServiceRes: Response = await (window as any).api.music.request(api, args)
+  const musicServiceRes: Response = await (desktopBridge as any).api.music.request(api, args)
   if (musicServiceRes.success) {
     return musicServiceRes.data
   } else {
