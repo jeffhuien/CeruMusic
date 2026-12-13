@@ -1,30 +1,54 @@
 <script lang="ts" setup>
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { seekTo } from '@renderer/utils/audio/globaPlayList'
+import { getLyricSongwriters } from '@common/pluginLyrics'
 import '@applemusic-like-lyrics/core/style.css'
-import {
-  BackgroundRender as CoreBackgroundRender,
-  PixiRenderer
-} from '@applemusic-like-lyrics/core'
+import { LayoutReason, LayoutReasonStrategyMap } from '@applemusic-like-lyrics/core'
 import { LyricPlayer, type LyricPlayerRef } from '@applemusic-like-lyrics/vue'
 import type { SongList } from '@renderer/types/audio'
-import { ref, computed, onMounted, watch, reactive, onBeforeUnmount, nextTick, toRaw } from 'vue'
+import {
+  ref,
+  computed,
+  onMounted,
+  onActivated,
+  onDeactivated,
+  watch,
+  reactive,
+  onBeforeUnmount,
+  nextTick,
+  toRaw
+} from 'vue'
+import { useBackgroundBeat } from '@renderer/composables/useBackgroundBeat'
+import { usePlayerBackground } from '@renderer/composables/usePlayerBackground'
+import { useAppBackground } from '@renderer/composables/useAppBackground'
 import { ControlAudioStore } from '@renderer/store/ControlAudio'
 import {
   Fullscreen1Icon,
   FullscreenExit1Icon,
   ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  InfoCircleIcon,
   PenBallIcon
 } from 'tdesign-icons-vue-next'
-import _ from 'lodash'
+import ScrollingText from './ScrollingText.vue'
 import { storeToRefs } from 'pinia'
 import { useSettingsStore } from '@renderer/store/Settings'
 import { useGlobalPlayStatusStore } from '@renderer/store/GlobalPlayStatus'
-import { useDlnaStore } from '@renderer/store/dlna'
-import { MessagePlugin } from 'tdesign-vue-next'
+import { MessagePlugin } from '@renderer/plugin/notifications'
 
 // 全局播放模式设置
 import { usePlaySettingStore } from '@renderer/store'
 import PlaySettings from './PlaySettings.vue'
+import SkinSimulatorBar from './SkinSimulatorBar.vue'
+import { provide } from 'vue'
+import { useSkinSimulator, skinSimulatorKey } from '@renderer/plugin/skinSimulator'
+import { playbackIdentity, regionTrackIdentity } from '@renderer/plugin/regionTrack'
+import { regionClock } from '@renderer/plugin/regionClock'
+import PluginRegion from '../PluginRegion.vue'
+import { restoreSkin, regionView, regionNotices } from '@renderer/plugin/regions'
 import LyricAdapter from './Lyric/LyricAdapter.vue'
+import PlayerArtwork from './PlayerArtwork.vue'
 import CommentsOverlay from './CommentsOverlay.vue'
 import LyricCopyOverlay from './LyricCopyOverlay.vue'
 import ListenTogetherOverlay from './ListenTogetherOverlay.vue'
@@ -32,8 +56,17 @@ import LtDanmakuLayer from '@renderer/components/ListenTogether/LtDanmakuLayer.v
 import { useLyricExtrasStore } from '@renderer/store/LyricExtras'
 
 const playSetting = usePlaySettingStore()
+onMounted(() => { void restoreSkin().catch(() => {}) })
+// 只调整 seek 时的阶梯延迟，仍由 AMLL 对齐逐字高亮和间奏状态。
+watch(
+  () => playSetting.getIsSeekLyricStagger,
+  (enabled) => {
+    LayoutReasonStrategyMap[LayoutReason.Seek].disableStagger = !enabled
+  },
+  { immediate: true }
+)
+
 const settingsStore = useSettingsStore()
-const dlnaStore = useDlnaStore()
 const globalPlayStatus = useGlobalPlayStatusStore()
 const { player } = storeToRefs(globalPlayStatus)
 const lyricExtrasStore = useLyricExtrasStore()
@@ -225,6 +258,9 @@ const props = withDefaults(defineProps<Props>(), {
   mainColor: '#rgb(0,0,0)',
   disableAutoHide: false
 })
+const simulator = useSkinSimulator(computed(() => props.show))
+provide(skinSimulatorKey, simulator)
+provide(regionTrackIdentity, computed(() => simulator.active.value ? 'simulator:' + simulator.sample.value : playbackIdentity(player.value.songInfo)))
 // 定义事件
 const emit = defineEmits([
   'toggle-fullscreen',
@@ -378,13 +414,13 @@ watch(
 // 切换全屏模式
 const toggleFullscreen = () => {
   // 状态由主进程的 onFullscreenChanged 事件回写，避免双重 toggle
-  window.api.toggleFullscreen()
+  desktopBridge.api.toggleFullscreen()
 }
 
-// 监听窗口化全屏状态变化（来自主进程）
+// 监听原生全屏状态变化（来自主进程）
 let unsubscribeFullscreen: (() => void) | null = null
 onMounted(async () => {
-  unsubscribeFullscreen = window.api.onFullscreenChanged((value: boolean) => {
+  unsubscribeFullscreen = desktopBridge.api.onFullscreenChanged((value: boolean) => {
     isFullscreen.value = value
   })
 })
@@ -434,11 +470,10 @@ const state = reactive({
   audioUrl: Audio.value.url,
   albumUrl: props.coverImage,
   albumIsVideo: false,
-  currentTime: 0,
-  lowFreqVolume: 1.0
+  currentTime: Math.round((Number(Audio.value.currentTime) || 0) * 1000),
+  lowFreqVolume: 0
 })
 
-const bgRef = ref<CoreBackgroundRender<PixiRenderer> | undefined>(undefined)
 const lyricPlayerRef = ref<LyricPlayerRef | undefined>(undefined)
 const backgroundContainer = ref<HTMLDivElement | null>(null)
 
@@ -465,6 +500,84 @@ const currentLyricOffset = computed(() => {
 const effectiveLyricTime = computed(
   () => (Number(state.currentTime) || 0) + currentLyricOffset.value
 )
+provide(regionClock, { currentTime: effectiveLyricTime, playing: computed(() => isAudioPlaying.value) })
+
+let lyricSyncFrame: number | undefined
+let lyricAutoResumeTimer: ReturnType<typeof setTimeout> | undefined
+
+const cancelLyricSync = () => {
+  if (lyricSyncFrame !== undefined) {
+    cancelAnimationFrame(lyricSyncFrame)
+    lyricSyncFrame = undefined
+  }
+}
+
+const cancelLyricAutoResume = () => {
+  if (lyricAutoResumeTimer !== undefined) {
+    clearTimeout(lyricAutoResumeTimer)
+    lyricAutoResumeTimer = undefined
+  }
+}
+
+// PlayMusic is cached by KeepAlive while navigating to settings. Wait until
+// FullPlay has been reinserted and laid out before asking either renderer to
+// reposition itself, otherwise AMLL can calculate against a zero-sized view.
+const syncLyricPosition = (rebuildView = false) => {
+  const elementTime = Number(Audio.value.audio?.currentTime)
+  const storeTime = Number(Audio.value.currentTime)
+  const currentTimeSeconds = Number.isFinite(elementTime)
+    ? elementTime
+    : Number.isFinite(storeTime)
+      ? storeTime
+      : 0
+  state.currentTime = Math.max(0, Math.round(currentTimeSeconds * 1000))
+
+  void nextTick(() => {
+    cancelLyricSync()
+    lyricSyncFrame = requestAnimationFrame(() => {
+      lyricSyncFrame = undefined
+      const ref = lyricPlayerRef.value as any
+      const amllPlayer = ref?.lyricPlayer
+      if (amllPlayer) {
+        if (rebuildView && typeof amllPlayer.rebuildLyricView === 'function') {
+          amllPlayer.rebuildLyricView(effectiveLyricTime.value)
+        } else {
+          amllPlayer.resetScroll?.()
+          amllPlayer.setCurrentTime?.(effectiveLyricTime.value, true)
+        }
+      }
+      ref?.refresh?.()
+    })
+  })
+}
+
+const scheduleLyricAutoResume = () => {
+  cancelLyricAutoResume()
+  // AMLL 自己管理滚动与回正，保留自定义渲染器的回正定时器即可。
+  if (playSetting.getUseAmlLyricRenderer) return
+  lyricAutoResumeTimer = setTimeout(() => {
+    lyricAutoResumeTimer = undefined
+    syncLyricPosition()
+  }, 3000)
+}
+
+onActivated(() => syncLyricPosition(true))
+onDeactivated(() => {
+  cancelLyricSync()
+  cancelLyricAutoResume()
+})
+
+watch(
+  () => props.show,
+  (visible) => {
+    if (visible) syncLyricPosition(true)
+    else {
+      cancelLyricSync()
+      cancelLyricAutoResume()
+    }
+  },
+  { immediate: true }
+)
 
 // 订阅音频事件，保持数据同步
 const unsubscribeTimeUpdate = ref<(() => void) | undefined>(undefined)
@@ -476,52 +589,29 @@ const actualCoverImage = computed(() => {
 })
 
 const jumpTime = (e) => {
-  if (dlnaStore.currentDevice) {
-    MessagePlugin.warning('投屏模式下不支持拖拽进度')
-    return
-  }
-  if (Audio.value.audio) Audio.value.audio.currentTime = e.line.getLine().startTime / 1000
+  if (Audio.value.audio) void seekTo(e.line.getLine().startTime / 1000)
+    .catch(error => MessagePlugin.warning('无法跳转播放位置：' + error.message))
 }
-// 背景渲染懒加载状态：仅在首次进入全屏时初始化 PIXI，避免在最小化播放栏期间空跑
-const bgInitialized = ref(false)
-let pendingAlbumImage: string | null = null
-
-// 监听封面图片变化
-watch(
-  () => actualCoverImage.value,
-  async (newImage) => {
-    // 若背景渲染器尚未初始化（用户还没打开过全屏），仅缓存待应用的封面，不触发任何 PIXI 工作
-    if (!bgRef.value) {
-      pendingAlbumImage = newImage
-      return
-    }
-    // 当处于隐藏状态时，缓存到下次显示再切（避免无意义的纹理上传）
-    if (!props.show) {
-      pendingAlbumImage = newImage
-      return
-    }
-    pendingAlbumImage = null
-    // 尝试获取旧的纹理引用，以便在过渡后手动销毁以防止内存泄漏
-    const renderer = bgRef.value as any
-    const oldTexture = renderer.curContainer?.children?.[0]?.texture
-
-    await bgRef.value.setAlbum(newImage, false)
-
-    // 延迟销毁旧纹理，确保过渡动画（约1秒）完成
-    if (oldTexture) {
-      setTimeout(() => {
-        if (oldTexture.baseTexture && !oldTexture.baseTexture.destroyed) {
-          try {
-            oldTexture.destroy(true)
-          } catch (e) {
-            console.warn('Failed to clean up old album texture:', e)
-          }
-        }
-      }, 2000)
-    }
-  },
-  { immediate: true }
-)
+// 窗口后台（最小化 / 隐藏到托盘 / 页面不可见）时暂停高开销动画与渲染。
+// 注意：隐藏到托盘时 document.hidden 不会变化，状态以主进程推送为准。
+const { isAppBackground } = useAppBackground()
+const isAppActive = computed(() => !isAppBackground.value)
+// [诊断] 后台状态变化回声（排查托盘降载用，定位后可移除）
+watch(isAppActive, (active) => {
+  try {
+    ;(desktopBridge as any)?.electron?.ipcRenderer?.send?.('app-window-background-ack', {
+      source: 'fullplay',
+      isAppActive: active
+    })
+  } catch {}
+})
+const { ready: bgInitialized } = usePlayerBackground(backgroundContainer, {
+  renderer: () => playSetting.getBackgroundRenderer,
+  album: () => actualCoverImage.value,
+  active: () => props.show && isAppActive.value,
+  lowFreqVolume: () => (playSetting.getIsBackgroundBeat ? state.lowFreqVolume : 0),
+  hasLyric: () => player.value.lyrics.lines.length > 0
+})
 
 // 在全屏播放显示时阻止系统息屏
 const blockerActive = ref(false)
@@ -530,10 +620,10 @@ watch(
   async (visible) => {
     try {
       if (visible && !blockerActive.value) {
-        await (window as any)?.api?.powerSaveBlocker?.start?.()
+        await (desktopBridge as any)?.api?.powerSaveBlocker?.start?.()
         blockerActive.value = true
       } else if (!visible && blockerActive.value) {
-        await (window as any)?.api?.powerSaveBlocker?.stop?.()
+        await (desktopBridge as any)?.api?.powerSaveBlocker?.stop?.()
         blockerActive.value = false
       }
     } catch (e) {
@@ -543,95 +633,14 @@ watch(
   { immediate: true }
 )
 
-// 初始化背景渲染器的函数
-const initBackgroundRender = async () => {
-  if (backgroundContainer.value) {
-    // 清理旧实例
-    if (bgRef.value) {
-      bgRef.value.dispose()
-      // 移除canvas元素
-      const canvas = bgRef.value.getElement()
-      canvas?.parentNode?.removeChild(canvas)
-    }
-
-    // 创建新实例
-    bgRef.value = CoreBackgroundRender.new(PixiRenderer)
-
-    // 获取canvas元素并添加到DOM
-    const canvas = bgRef.value.getElement()
-    canvas.style.position = 'absolute'
-    canvas.style.top = '0'
-    canvas.style.left = '0'
-    canvas.style.width = '100%'
-    canvas.style.height = '100%'
-    canvas.style.zIndex = '-1'
-
-    backgroundContainer.value.appendChild(canvas)
-
-    // 设置参数
-    bgRef.value.setRenderScale(0.5)
-    bgRef.value.setFlowSpeed(1)
-    bgRef.value.setFPS(30)
-    bgRef.value.setHasLyric(player.value.lyrics.lines.length > 10)
-
-    // 设置专辑图片
-    await bgRef.value.setAlbum(actualCoverImage.value, false)
-    // 恢复动画
-    bgRef.value.resume()
-  }
-}
-
-// 首次进入全屏时才创建 PIXI 实例；之后通过 pause/resume 控制是否产生 GPU 工作
-const ensureBackgroundRender = async () => {
-  if (bgRef.value) return
-  await initBackgroundRender()
-  // 应用挂载期间收集的最新封面（initBackgroundRender 内部已 setAlbum 一次，
-  // 但若期间封面 watch 又有更新，这里以最新为准）
-  if (bgRef.value && pendingAlbumImage) {
-    const img = pendingAlbumImage
-    pendingAlbumImage = null
-    try {
-      await (bgRef.value as any).setAlbum(img, false)
-    } catch {}
-  }
-  // 略微延迟标记，避免 PIXI 第一帧未刷出时露出黑色
-  requestAnimationFrame(() => {
-    bgInitialized.value = true
-  })
-}
-
-// 组件挂载时不主动创建背景渲染器（懒加载）
-onMounted(() => {})
-
-// 跟随全屏显隐控制背景渲染：显示时确保实例存在并 resume；隐藏时 pause 释放主线程/GPU
-watch(
-  () => props.show,
-  async (visible) => {
-    if (visible) {
-      await ensureBackgroundRender()
-      // 应用隐藏期间累积的待处理封面
-      if (bgRef.value && pendingAlbumImage) {
-        const img = pendingAlbumImage
-        pendingAlbumImage = null
-        try {
-          await bgRef.value.setAlbum(img, false)
-        } catch {}
-      }
-      bgRef.value?.resume()
-    } else {
-      bgRef.value?.pause()
-    }
-  },
-  { immediate: true }
-)
-
 // 组件卸载前清理订阅
 onBeforeUnmount(async () => {
+  cancelLyricSync()
+  cancelLyricAutoResume()
   // 移除事件监听器
   unsubscribeFullscreen?.()
   unsubscribeFullscreen = null
   window.removeEventListener('mousemove', resetIdleTimer)
-  window.removeEventListener('resize', debouncedCheckOverflow)
   document.removeEventListener('click', handleClickOutside)
 
   if (idleTimer) clearTimeout(idleTimer)
@@ -640,7 +649,7 @@ onBeforeUnmount(async () => {
   // 组件卸载时确保恢复系统息屏
   if (blockerActive.value) {
     try {
-      await (window as any)?.api?.powerSaveBlocker?.stop?.()
+      await (desktopBridge as any)?.api?.powerSaveBlocker?.stop?.()
     } catch {}
     blockerActive.value = false
   }
@@ -654,13 +663,6 @@ onBeforeUnmount(async () => {
   if (Audio.value.audio) {
     Audio.value.audio.removeEventListener('play', updatePlayState)
     Audio.value.audio.removeEventListener('pause', updatePlayState)
-  }
-  // 清理背景渲染器资源
-  if (bgRef.value) {
-    const canvas = bgRef.value.getElement()
-    canvas?.parentNode?.removeChild(canvas)
-    bgRef.value.dispose()
-    bgRef.value = undefined
   }
   // 清理歌词播放器资源
   lyricPlayerRef.value?.lyricPlayer?.dispose()
@@ -679,22 +681,20 @@ watch(
   () => Audio.value.currentTime,
   (newTime) => {
     state.currentTime = Math.round(newTime * 1000)
-  }
+  },
+  { immediate: true }
 )
 
-// 处理低频音量更新
-const handleLowFreqUpdate = (volume: number) => {
-  state.lowFreqVolume = volume
-  // console.log('lowFreqVolume', volume)
-}
+const isTitaniumBackground = computed(() => playSetting.getBackgroundRenderer === 'titanium')
 
-// 计算偏白的主题色
+// 流沙背景明暗独立于封面，文字和图标统一使用白色。
 const lightMainColor = computed(() => {
+  if (isTitaniumBackground.value) return '#fff'
   return player.value.coverDetail.lightMainColor || 'rgba(255, 255, 255, 0.9)'
 })
 
 const useBlackText = computed(() => {
-  return player.value.coverDetail.useBlackText
+  return !isTitaniumBackground.value && player.value.coverDetail.useBlackText
 })
 
 // 由封面取色生成的纯色渐变背景，可控且色块干净，避免封面原图杂色
@@ -745,11 +745,6 @@ const lyricViewColor = computed(() => {
 //   return playSetting.getisJumpLyric ? '0' : '-25%'
 // })
 
-// --- 滚动文字逻辑 Start ---
-const titleRef = ref<HTMLElement | null>(null)
-const shouldScrollTitle = ref(false)
-const titleContentRef = ref<HTMLElement | null>(null)
-
 const songName = computed(() => {
   const info = player.value.songInfo
   if (info && 'name' in info && typeof info.name === 'string') {
@@ -758,86 +753,106 @@ const songName = computed(() => {
   return '未知歌曲'
 })
 
-const checkOverflow = async () => {
-  await nextTick()
-
-  // 检查标题
-  if (titleRef.value && titleContentRef.value) {
-    // 比较内容宽度（scrollWidth）和容器宽度（clientWidth）
-    // 为了准确测量，暂时移除滚动相关的类可能会更准，但这里我们主要看 content 的自然宽度
-    const containerWidth = titleRef.value.clientWidth
-    const contentWidth = titleContentRef.value.offsetWidth
-    shouldScrollTitle.value = contentWidth > containerWidth
-  }
-}
-
-// 监听歌曲信息变化和窗口大小变化
-watch(() => [props.songInfo, props.show], checkOverflow, { immediate: true })
-
-// watchEffect(() => {
-//   if (Audio.value.isPlay) {
-//     bgRef.value?.resume()
-//   } else {
-//     bgRef.value?.pause()
-//   }
-// })
+const songSubtitle = computed(() => [player.value.songInfo?.singer, player.value.songInfo?.albumName].filter(Boolean).join(' / '))
 
 // 点击外部关闭设置面板
 const floatActionRef = ref<HTMLElement | null>(null)
+const skinButton = ref<HTMLButtonElement | null>(null)
+function closeSettings() {
+  showSettings.value = false
+  skinButton.value?.focus({ preventScroll: true })
+}
 const handleClickOutside = (event: MouseEvent) => {
   if (
     showSettings.value &&
     floatActionRef.value &&
-    !floatActionRef.value.contains(event.target as Node)
+    !event.composedPath().includes(floatActionRef.value)
   ) {
     showSettings.value = false
   }
 }
 
 // --- 后台暂停动画逻辑 Start ---
-const isAppActive = ref(!document.hidden)
 
-const handleVisibilityChange = () => {
-  isAppActive.value = !document.hidden
-  if (document.hidden) {
-    bgRef.value?.pause()
-  } else {
-    bgRef.value?.resume()
+useBackgroundBeat(
+  () => Audio.value.audio,
+  () => playSetting.getIsBackgroundBeat && props.show && Audio.value.isPlay && isAppActive.value,
+  (volume) => {
+    state.lowFreqVolume = volume
   }
-}
+)
 
-const handleWindowFocus = () => {
-  isAppActive.value = !document.hidden
-  if (!document.hidden) {
-    bgRef.value?.resume()
-  }
-}
 // --- 后台暂停动画逻辑 End ---
 
-// 保存 debounce 函数引用以便后续移除
-const debouncedCheckOverflow = _.debounce(checkOverflow, 200)
-
 onMounted(() => {
-  window.addEventListener('resize', debouncedCheckOverflow)
-  document.addEventListener('click', handleClickOutside)
+  document.addEventListener('click', handleClickOutside, true)
   window.addEventListener('keydown', handleKeyDown)
-  document.addEventListener('visibilitychange', handleVisibilityChange)
-  // window.addEventListener('blur', handleWindowBlur)
-  window.addEventListener('focus', handleWindowFocus)
-  // 初始检查
-  setTimeout(checkOverflow, 500)
 })
 
 onUnmounted(() => {
-  window.removeEventListener('resize', debouncedCheckOverflow)
-  document.removeEventListener('click', handleClickOutside)
+  document.removeEventListener('click', handleClickOutside, true)
   window.removeEventListener('keydown', handleKeyDown)
-  document.removeEventListener('visibilitychange', handleVisibilityChange)
-  // window.removeEventListener('blur', handleWindowBlur)
-  window.removeEventListener('focus', handleWindowFocus)
 })
 // removed redundant onBeforeUnmount
-// --- 滚动文字逻辑 End ---
+const skinCover = ref<string | null>(null)
+watch(() => {
+  if (!props.show || simulator.active.value || !actualCoverImage.value?.startsWith('ceru-cover://')) return null
+  return (['player.stage', 'player.artwork', 'player.background', 'player.visualizer', 'player.songInfo'] as const)
+    .some(name => regionView(name)) ? actualCoverImage.value : null
+}, async (source, _previous, clean) => {
+  skinCover.value = null
+  if (!source) return
+  const image = new Image()
+  let active = true
+  clean(() => { active = false; image.removeAttribute('src') })
+  image.crossOrigin = 'anonymous'
+  image.src = source
+  try {
+    await image.decode()
+    if (!active) return
+    const scale = Math.min(1, 512 / Math.max(image.naturalWidth, image.naturalHeight))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+    const context = canvas.getContext('2d')
+    if (!context) return
+    context.drawImage(image, 0, 0, canvas.width, canvas.height)
+    skinCover.value = canvas.toDataURL('image/webp', 0.85)
+  } catch { /* The selected skin can render its normal no-cover state. */ }
+}, { immediate: true })
+const regionContent = computed(() => {
+  if (simulator.active.value) return { track: simulator.track.value, durationMs: simulator.durationMs, artwork: null, layout: playSetting.getLayoutMode, palette: simulator.palette.value }
+  const artwork = actualCoverImage.value?.startsWith('ceru-cover://') ? skinCover.value : actualCoverImage.value
+  const song = player.value.songInfo
+  const durationMs = Number.isFinite(Audio.value.duration) ? Math.round(Audio.value.duration * 1000) : undefined
+  return { track: { title:songName.value, artists:[String(song?.singer ?? '')].filter(Boolean), album:String(song?.albumName ?? ''), durationMs }, durationMs,
+    artwork: typeof artwork === 'string' && /^data:image\/(png|jpeg|webp);base64,/i.test(artwork) && artwork.length < 2_000_000 ? artwork : null,
+    layout:playSetting.getLayoutMode, palette:{ accent: props.mainColor, foreground:useBlackText.value ? '#222' : '#fff', background:useBlackText.value ? '#f4f4f4' : '#242424' } }
+})
+const stageSelected = computed(() => props.show && !!regionView('player.stage'))
+const warnings = computed(() => regionNotices.value.filter(item => item.reason === 'warning'))
+const partsVisible = computed(() => props.show && !stageSelected.value)
+const lyricSongwriters = computed(() =>
+  playSetting.getIsGrepLyricInfo ? [] : getLyricSongwriters(player.value.lyrics.crlyric)
+)
+const displayedLyricLines = computed(() => {
+  const lines = toRaw(player.value.lyrics.lines)
+  if (playSetting.getShowLyricRomanization) return lines
+  return lines.map((line) => ({
+    ...line,
+    romanLyric: '',
+    words: line.words.map((word) => ({ ...word, romanWord: '' }))
+  }))
+})
+const lyricRegionContent = computed(() => !props.show || (!stageSelected.value && !regionView('player.lyrics')) ? {} : ({
+  track:regionContent.value.track, layout: regionContent.value.layout, palette:regionContent.value.palette,
+  forward:{alignPosition:playSetting.getLayoutMode === 'cd' && playSetting.getShowLeftPanel ? 0.5 : 0.34,
+    enableBlur:playSetting.getIsBlurLyric,enableSpring:playSetting.getisJumpLyric,enableScale:playSetting.getisJumpLyric},
+  lines:simulator.active.value ? simulator.fixture.value.lines : displayedLyricLines.value.map(line => ({startTimeMs:line.startTime, endTimeMs:line.endTime, text:line.words.map(word => word.word).join(''),
+    translation:line.translatedLyric, romanization:line.romanLyric, isBackground:line.isBG, isDuet:line.isDuet,
+    words:line.words.map(word => ({text:word.word, startTimeMs:word.startTime, endTimeMs:word.endTime, romanization:word.romanWord}))}))
+}))
+const stageContent = computed(() => stageSelected.value ? {...regionContent.value,...lyricRegionContent.value} : {})
 </script>
 
 <template>
@@ -846,11 +861,13 @@ onUnmounted(() => {
     :class="{
       active: props.show,
       'use-black-text': useBlackText,
-      idle: isIdle,
+      idle: isIdle && !stageSelected,
       animating: isAnimating
     }"
   >
+    <PluginRegion name="player.stage" :visible="props.show" :content="stageContent" :position-ms="effectiveLyricTime" :playing="isAudioPlaying" :audio="Audio.audio" surface-class="plugin-stage">
     <!-- 兜底渐变背景：双层交替淡入，由封面取色生成；切歌时颜色平滑过渡 -->
+    <PluginRegion name="player.background" :visible="partsVisible" :content="regionContent" :position-ms="effectiveLyricTime" :playing="isAudioPlaying" :audio="Audio.audio" surface-class="plugin-background">
     <div
       class="bg-fallback bg-fallback-a"
       :class="{ active: activeLayer === 'A' }"
@@ -861,38 +878,17 @@ onUnmounted(() => {
       :class="{ active: activeLayer === 'B' }"
       :style="{ backgroundImage: bgLayerB }"
     ></div>
-    <!-- PIXI 背景渲染层：未进入全屏时不创建实例；隐藏时 pause -->
+    <!-- 动态背景层：未进入全屏时不创建实例；隐藏时 pause -->
     <div
       ref="backgroundContainer"
       class="bg-render"
-      :class="{ 'bg-render-active': props.show && bgInitialized }"
+      :class="{
+        'bg-render-active': props.show && bgInitialized,
+        'bg-render-mesh': playSetting.getBackgroundRenderer === 'mesh'
+      }"
     ></div>
     <div v-if="showFestivalEffects" ref="festivalOverlay" class="festival-overlay"></div>
-    <!-- 全屏按钮 -->
-    <button
-      class="fullscreen-btn"
-      :class="{ 'black-text': useBlackText }"
-      @click="toggleFullscreen"
-    >
-      <Fullscreen1Icon v-if="!isFullscreen" class="icon" />
-      <FullscreenExit1Icon v-else class="icon" />
-    </button>
-    <button
-      class="putawayscreen-btn"
-      :class="{ 'black-text': useBlackText }"
-      @click="emit('toggle-fullscreen')"
-    >
-      <ChevronDownIcon class="icon" />
-    </button>
-    <Transition name="fade-nav">
-      <TitleBarControls
-        v-if="props.show"
-        class="top"
-        style="-webkit-app-region: drag"
-        :color="useBlackText ? 'black' : 'white'"
-        :show-account="false"
-      />
-    </Transition>
+    </PluginRegion>
     <div
       class="playbox"
       :style="{
@@ -906,83 +902,44 @@ onUnmounted(() => {
         'single-column': !showLeftPanel
       }"
     >
-      <div
-        class="left"
-        :style="player.lyrics.lines.length <= 0 && showLeftPanel ? 'width:100vw' : ''"
-      >
+      <div class="left" :class="{ 'no-lyric': player.lyrics.lines.length <= 0 && !regionView('player.lyrics') }">
         <template v-if="playSetting.getLayoutMode === 'cd'">
-          <img
-            class="pointer"
-            :class="{ playing: isAudioPlaying }"
-            src="@renderer/assets/pointer.png"
-            alt="pointer"
-          />
-          <div
-            class="cd-container"
-            :class="{ playing: isAudioPlaying }"
-            :style="
-              !isAudioPlaying
-                ? 'animation-play-state: paused;'
-                : '' +
-                  (player.lyrics.lines.length <= 0
-                    ? 'width:70vh;height:70vh; transition: width 0.3s ease, height 0.3s ease; transition-delay: 0.8s;'
-                    : '')
-            "
-          >
-            <!-- 黑胶唱片 -->
-            <div class="vinyl-record"></div>
-            <!-- 唱片标签 -->
-            <div class="vinyl-label">
-              <s-image :src="coverImage" shape="circle" class="cover" />
-              <div class="label-shine"></div>
-            </div>
-            <!-- 中心孔 -->
-            <div class="center-hole"></div>
-          </div>
+          <PluginRegion name="player.artwork" :visible="partsVisible" :content="regionContent" :position-ms="effectiveLyricTime" :playing="isAudioPlaying" surface-class="plugin-artwork">
+          <PlayerArtwork mode="vinyl" :artwork="coverImage" :alt="songName" :playing="isAudioPlaying" :class="{ 'no-lyric': player.lyrics.lines.length <= 0 }" />
+          </PluginRegion>
+          <PluginRegion v-if="regionView('player.songInfo')" name="player.songInfo" :visible="partsVisible" :content="regionContent" :position-ms="effectiveLyricTime" :playing="isAudioPlaying" surface-class="plugin-song-info" />
         </template>
 
         <template v-else-if="playSetting.getLayoutMode === 'cover'">
           <div class="cover-layout-container">
-            <div class="cover-wrapper-square" :class="{ playing: controlAudio.Audio.isPlay }">
-              <s-image :src="actualCoverImage" class="cover-img-square" shape="round" fit="cover" />
+            <div class="cover-wrapper-square">
+              <PluginRegion name="player.artwork" :visible="partsVisible" :content="regionContent" :position-ms="effectiveLyricTime" :playing="isAudioPlaying" surface-class="plugin-artwork">
+              <PlayerArtwork mode="square" :artwork="actualCoverImage" :alt="songName" :playing="controlAudio.Audio.isPlay" />
+              </PluginRegion>
             </div>
             <div class="song-info-area">
-              <div ref="titleRef" class="song-title-large text-scroll-container">
-                <div class="text-scroll-wrapper" :class="{ 'animate-scroll': shouldScrollTitle }">
-                  <div ref="titleContentRef" class="text-scroll-item">
-                    {{ songName }}
-                  </div>
-                  <div v-if="shouldScrollTitle" class="text-scroll-item">
-                    {{ songName }}
-                  </div>
-                </div>
-              </div>
-              <div class="song-meta-large">
-                <span class="artist">{{ (player.songInfo as any)?.singer }}</span>
-                <span
-                  v-if="(player.songInfo as any)?.singer && (player.songInfo as any)?.albumName"
-                  class="divider"
-                >
-                  /
-                </span>
-                <span class="album">{{ (player.songInfo as any)?.albumName }}</span>
-              </div>
+              <PluginRegion name="player.songInfo" :visible="partsVisible" :content="regionContent" :position-ms="effectiveLyricTime" :playing="isAudioPlaying" surface-class="plugin-song-info">
+                <ScrollingText class="song-title-large" :text="songName" :active="props.show" :title="songName" />
+                <ScrollingText class="song-meta-large" :text="songSubtitle" :active="props.show" :title="songSubtitle" />
+              </PluginRegion>
             </div>
           </div>
         </template>
       </div>
       <div
-        v-if="player.lyrics.lines.length > 0"
+        v-if="player.lyrics.lines.length > 0 || regionView('player.lyrics')"
         class="right"
         @contextmenu.prevent="lyricExtrasStore.openCopy()"
       >
+        <PluginRegion name="player.lyrics" :visible="partsVisible" :content="lyricRegionContent" :position-ms="effectiveLyricTime" :playing="isAudioPlaying" surface-class="plugin-lyrics">
         <component
           :is="playSetting.getUseAmlLyricRenderer ? LyricPlayer : LyricAdapter"
           ref="lyricPlayerRef"
-          :lyric-lines="toRaw(player.lyrics.lines) || []"
+          :lyric-lines="displayedLyricLines"
           :current-time="effectiveLyricTime"
           :word-fade-width="0.5"
           :playing="isAudioPlaying"
+          :disabled="!props.show || !isAppActive"
           class="lyric-player"
           :align-position="
             playSetting.getLayoutMode === 'cd' && playSetting.getShowLeftPanel ? 0.5 : 0.34
@@ -992,28 +949,54 @@ onUnmounted(() => {
           :enable-scale="playSetting.getisJumpLyric"
           :text-align="!playSetting.getShowLeftPanel ? 'center' : 'left'"
           :style="playSetting.getShowLeftPanel ? '' : 'text-align: center;'"
+          @wheel="scheduleLyricAutoResume"
+          @touchend="scheduleLyricAutoResume"
           @line-click="jumpTime"
-        />
+        >
+          <template v-if="lyricSongwriters.length" #bottom-line>
+            <div class="lyric-songwriters">{{ '词曲署名：' + lyricSongwriters.join('、') }}</div>
+          </template>
+        </component>
+        </PluginRegion>
       </div>
     </div>
     <!-- 音频可视化组件 -->
     <div
-      v-if="props.show && coverImage && playSetting.getIsAudioVisualizer"
+      v-if="partsVisible && playSetting.getIsAudioVisualizer && (coverImage || regionView('player.visualizer'))"
       class="audio-visualizer-container"
       :class="{ idle: isIdle }"
     >
-      <AudioVisualizer
-        :show="Audio.isPlay"
+      <PluginRegion name="player.visualizer" :visible="partsVisible" :content="regionContent" :position-ms="effectiveLyricTime" :playing="isAudioPlaying" :audio="Audio.audio" surface-class="plugin-visualizer">
+      <AudioVisualizer v-if="coverImage"
+        :show="Audio.isPlay && isAppActive"
         :height="70"
         :bar-count="80"
         :color="mainColor"
-        @low-freq-update="handleLowFreqUpdate"
+        continuous
       />
+      </PluginRegion>
     </div>
+    </PluginRegion>
 
-    <div ref="floatActionRef" class="float-action" :class="{ idle: isIdle }">
-      <t-Tooltip content="播放器主题" placement="bottom">
-        <button class="skin-btn" @click="showSettings = !showSettings">
+    <SkinSimulatorBar />
+    <button class="fullscreen-btn" :class="{ 'black-text': useBlackText }" aria-label="切换全屏" @click="toggleFullscreen">
+      <Fullscreen1Icon v-if="!isFullscreen" class="icon" /><FullscreenExit1Icon v-else class="icon" />
+    </button>
+    <button class="putawayscreen-btn" :class="{ 'black-text': useBlackText }" aria-label="收起播放器" @click="emit('toggle-fullscreen')">
+      <ChevronDownIcon class="icon" />
+    </button>
+    <Transition name="fade-nav">
+      <TitleBarControls v-if="props.show" class="top" style="-webkit-app-region: drag" :color="useBlackText ? 'black' : 'white'" :show-account="false" />
+    </Transition>
+
+    <div ref="floatActionRef" class="float-action" :class="{ idle: isIdle && !showSettings }" @keydown.esc.stop="closeSettings">
+      <div v-if="!showSettings && warnings.length" class="health-summary">
+        <InfoCircleIcon aria-hidden="true" />
+        <span role="status">{{ warnings.length === 1 ? '皮肤显示不够流畅' : `${warnings.length} 个区域显示不够流畅` }}</span>
+        <button type="button" @click="showSettings = true; skinButton?.focus()">查看<ChevronRightIcon aria-hidden="true" /></button>
+      </div>
+      <t-Tooltip content="播放器个性化" placement="left" :disabled="showSettings">
+        <button ref="skinButton" type="button" class="skin-btn" aria-label="播放器个性化" :aria-expanded="showSettings" :aria-controls="showSettings ? 'player-personalization' : undefined" @click="showSettings = !showSettings">
           <pen-ball-icon
             :fill-color="'transparent'"
             :stroke-color="'currentColor'"
@@ -1022,8 +1005,9 @@ onUnmounted(() => {
           />
         </button>
       </t-Tooltip>
-      <Transition name="fade-up">
-        <div v-if="showSettings" class="settings-panel">
+      <Transition name="personalization-pop">
+        <div v-if="showSettings" id="player-personalization" class="settings-panel" role="region" aria-label="播放器个性化">
+          <div class="settings-heading"><strong>播放器个性化</strong><button type="button" aria-label="关闭个性化面板" @click="closeSettings"><CloseIcon aria-hidden="true" /></button></div>
           <PlaySettings />
         </div>
       </Transition>
@@ -1054,6 +1038,12 @@ onUnmounted(() => {
 </template>
 
 <style lang="scss" scoped>
+.full-play :deep(.plugin-stage) { position: absolute; inset: 0 0 var(--play-bottom-height); height: auto; z-index: 0; }
+.full-play :deep(.plugin-song-info) { width: 100%; height: 5.5rem; min-width: 0; }
+.full-play :deep(.plugin-visualizer) { width: 100%; height: 70px; }
+.full-play :deep(.plugin-background) { position: absolute; inset: 0; z-index: -1; pointer-events: none }
+.full-play :deep(.plugin-artwork) { width: 100%; aspect-ratio: 1; height: auto }
+.full-play :deep(.plugin-lyrics) { width: 100%; height: calc(100vh - var(--play-bottom-height)); min-height: 220px }
 .festival-overlay {
   position: absolute;
   top: 0;
@@ -1192,7 +1182,14 @@ onUnmounted(() => {
   }
 }
 
-/* PIXI 背景层：仅全屏激活后淡入显示 */
+.lyric-songwriters {
+  padding: 0.6em 0;
+  font-size: 0.9rem;
+  opacity: 0.7;
+  overflow-wrap: anywhere;
+}
+
+/* 动态背景层：仅全屏激活后淡入显示 */
 .bg-render {
   position: absolute;
   inset: 0;
@@ -1202,6 +1199,12 @@ onUnmounted(() => {
   pointer-events: none;
   contain: strict;
   will-change: opacity;
+}
+// Mesh 额外柔化封面色块；其他渲染器保持原有的画面效果。
+.bg-render-mesh {
+  --background-blur: clamp(24px, 3vw, 48px);
+  inset: calc(var(--background-blur) * -3);
+  filter: blur(var(--background-blur));
 }
 .bg-render-active {
   opacity: 1;
@@ -1215,10 +1218,12 @@ onUnmounted(() => {
   // transition: top 0.28s cubic-bezier(0.8, 0, 0.8, 0.43);
   top: var(--height);
   left: 0;
-  width: 100vw;
-  height: 100vh;
+  right: -1px;
+  width: auto;
+  height: calc(100% + 1px);
   color: var(--text-color);
-  overflow: hidden; /* 裁掉未全屏时 bg-fallback 的 blur 光晕外溢到主内容区 */
+  overflow: clip;
+  container-type: size;
 
   &.animating {
     transition: top 0.28s cubic-bezier(0.8, 0, 0.8, 0.43);
@@ -1257,6 +1262,7 @@ onUnmounted(() => {
 
   .top {
     position: absolute;
+    top: 0;
     width: calc(100% - 200px);
     z-index: 1;
     right: 0;
@@ -1272,9 +1278,9 @@ onUnmounted(() => {
     -webkit-drop-filter: blur(80px);
     padding: 0 10vw;
     -webkit-drop-filter: blur(80px);
-    overflow: hidden;
     display: flex;
     position: relative;
+    --cd-size: var(--cd-width-auto);
     --cd-width-auto: max(200px, min(30vw, 700px, calc(100vh - var(--play-bottom-height) - 250px)));
 
     .left {
@@ -1283,6 +1289,11 @@ onUnmounted(() => {
       transition: all 0.5s cubic-bezier(0.34, 1.56, 0.64, 1);
       opacity: 1;
       transform: translateX(0);
+
+      // 无歌词时右侧不渲染，左侧占满整行
+      &.no-lyric {
+        width: 100%;
+      }
     }
 
     .right {
@@ -1297,178 +1308,14 @@ onUnmounted(() => {
       margin: 0 0 var(--play-bottom-height) 0;
       perspective: 1000px;
 
-      .pointer {
-        user-select: none;
-        -webkit-user-drag: none;
-        position: absolute;
+      .vinyl-artwork { --record-margin: 0; }
+      .vinyl-artwork.no-lyric { --cd-size: 50vh; }
+      .vinyl-artwork :deep(.pointer) {
         width: calc(var(--cd-width-auto) / 3.5);
         left: calc(50% - 1.8vh);
-        top: calc(50% - var(--cd-width-auto) / 2 - calc(var(--cd-width-auto) / 3.5) - 1vh);
-        transform: rotate(-20deg);
+        top: calc(50% - var(--cd-width-auto) / 2 - var(--cd-width-auto) / 3.5 - 1vh);
+        bottom: auto;
         transform-origin: 1.8vh 1.8vh;
-        z-index: 2;
-        transition: transform 0.3s;
-
-        &.playing {
-          transform: rotate(0deg);
-        }
-      }
-
-      .cd-container {
-        width: var(--cd-width-auto);
-        height: var(--cd-width-auto);
-        position: relative;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        animation: rotateRecord 33s linear infinite;
-        transition: filter 0.3s ease;
-        filter: drop-shadow(0 15px 35px rgba(0, 0, 0, 0.6));
-
-        &:hover {
-          filter: drop-shadow(0 20px 45px rgba(0, 0, 0, 0.7));
-        }
-
-        /* 黑胶唱片主体 */
-        .vinyl-record {
-          aspect-ratio: 1/1;
-
-          // margin-top: calc(var(--play-bottom-height) / 2);
-          width: 100%;
-          height: 100%;
-          position: relative;
-          border-radius: 50%;
-          background: radial-gradient(circle at 50% 50%, #1a1a1a 0%, #0d0d0d 100%);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          overflow: hidden;
-
-          /* 唱片纹理轨道 */
-          &::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            border-radius: 50%;
-            background:
-              repeating-conic-gradient(
-                from 0deg,
-                transparent 0deg,
-                rgba(255, 255, 255, 0.02) 0.5deg,
-                transparent 1deg,
-                rgba(255, 255, 255, 0.01) 1.5deg,
-                transparent 2deg
-              ),
-              repeating-radial-gradient(
-                circle at 50% 50%,
-                transparent 0px,
-                rgba(255, 255, 255, 0.03) 1px,
-                transparent 2px,
-                transparent 8px
-              );
-            z-index: 1;
-          }
-
-          /* 唱片光泽效果 */
-          &::after {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: radial-gradient(
-              ellipse at 30% 30%,
-              rgba(255, 255, 255, 0.08) 0%,
-              rgba(255, 255, 255, 0.04) 25%,
-              rgba(255, 255, 255, 0.02) 50%,
-              rgba(255, 255, 255, 0.01) 75%,
-              transparent 100%
-            );
-            border-radius: 50%;
-            z-index: 2;
-            animation: vinylShine 6s ease-in-out infinite;
-          }
-        }
-
-        /* 唱片标签区域 */
-        .vinyl-label {
-          position: absolute;
-          width: 60%;
-          height: 60%;
-          background: radial-gradient(
-            circle at 50% 50%,
-            rgba(40, 40, 40, 0.95) 0%,
-            rgba(25, 25, 25, 0.98) 70%,
-            rgba(15, 15, 15, 1) 100%
-          );
-          border-radius: 50%;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          z-index: 3;
-          box-shadow:
-            inset 0 0 20px rgba(0, 0, 0, 0.8),
-            inset 0 0 0 1px rgba(255, 255, 255, 0.05),
-            0 0 10px rgba(0, 0, 0, 0.5);
-
-          :deep(.cover) {
-            position: relative;
-            z-index: 4;
-            border-radius: 50%;
-            overflow: hidden;
-            box-shadow:
-              0 0 20px rgba(0, 0, 0, 0.4),
-              inset 0 0 0 2px rgba(255, 255, 255, 0.1);
-            width: 95% !important;
-            height: 95% !important;
-            aspect-ratio: 1 / 1;
-
-            img {
-              user-select: none;
-              -webkit-user-drag: none;
-              border-radius: 50%;
-              filter: brightness(0.85) contrast(1.15) saturate(1.1);
-              width: 100% !important;
-              height: 100% !important;
-              object-fit: cover;
-            }
-          }
-
-          /* 标签光泽 */
-          .label-shine {
-            position: absolute;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: radial-gradient(
-              ellipse at 25% 25%,
-              rgba(255, 255, 255, 0.1) 0%,
-              transparent 50%
-            );
-            border-radius: 50%;
-            z-index: 5;
-            pointer-events: none;
-            animation: labelShine 8s ease-in-out infinite;
-          }
-        }
-
-        /* 中心孔 */
-        .center-hole {
-          position: absolute;
-          width: 8%;
-          height: 8%;
-          background: radial-gradient(circle, #000 0%, #111 30%, #222 70%, #333 100%);
-          border-radius: 50%;
-          z-index: 10;
-          box-shadow:
-            inset 0 0 8px rgba(0, 0, 0, 0.9),
-            0 0 3px rgba(0, 0, 0, 0.8);
-        }
       }
     }
 
@@ -1531,6 +1378,12 @@ onUnmounted(() => {
         flex-direction: column;
         justify-content: center;
         align-items: flex-start;
+
+        // 无歌词时右侧不渲染，左侧占满整行并居中
+        &.no-lyric {
+          width: 100%;
+          align-items: center;
+        }
       }
       .right {
         padding-left: 3vw;
@@ -1564,52 +1417,27 @@ onUnmounted(() => {
 
     .cover-layout-container {
       width: 100%;
+      height: calc(100vh - var(--play-bottom-height) - 40px);
       display: flex;
       flex-direction: column;
+      align-items: center;
+      justify-content: center;
       gap: 40px;
       margin-top: calc(var(--play-bottom-height) / 2);
-      max-height: calc(100vh - 200px);
 
       .cover-wrapper-square {
         width: 100%;
-        max-width: min(480px, 45vh);
+        // 由可用宽度与「扣除歌名区后的可用高度」共同约束，居中放大但不溢出
+        max-width: min(100%, calc(100vh - var(--play-bottom-height) - 200px));
+        max-height: 100%;
         aspect-ratio: 1/1;
-        border-radius: 24px;
-        overflow: hidden;
-        box-shadow:
-          0 25px 50px -12px rgba(0, 0, 0, 0.5),
-          0 0 0 1px rgba(255, 255, 255, 0.1);
-        transition: transform 0.44s cubic-bezier(0.44, 2, 0.64, 1);
+        flex-shrink: 1;
+        min-height: 0;
         margin: 0 auto;
-        transform: scale(0.8);
-
-        &.playing {
-          transform: scale(1);
-
-          &:hover {
-            transition: transform 0.2s;
-            transform: scale(1.02);
-          }
-        }
-
-        &:hover {
-          transform: scale(0.82);
-        }
-
-        :deep(.cover-img-square) {
-          width: 100%;
-          height: 100%;
-          object-fit: cover;
-          user-select: none;
-          img {
-            -webkit-user-drag: none;
-
-            user-select: none;
-          }
-        }
       }
 
       .song-info-area {
+        min-width: 0;
         width: 100%;
         display: flex;
         flex-direction: column;
@@ -1621,69 +1449,20 @@ onUnmounted(() => {
           color: rgba(255, 255, 255, 0.95);
           line-height: 1.2;
           letter-spacing: -0.5px;
-          /* display: -webkit-box; */
-          /* -webkit-line-clamp: 2; */
-          /* -webkit-box-orient: vertical; */
-          /* overflow: hidden; */
           text-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
-
-          &.text-scroll-container {
-            overflow: hidden;
-            white-space: nowrap;
-            position: relative;
-            width: 100%;
-          }
-
-          .text-scroll-wrapper {
-            display: inline-flex;
-            &.animate-scroll {
-              animation: scroll 15s linear infinite;
-            }
-          }
-
-          .text-scroll-item {
-            font-weight: 800;
-            flex-shrink: 0;
-            padding-right: 2rem;
-            display: inline-block;
-          }
         }
 
         .song-meta-large {
           font-size: min(1.5vw, 20px);
-          color: rgba(255, 255, 255, 0.6);
           font-weight: 600;
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          flex-wrap: wrap;
-          opacity: 0.55;
-          .artist {
-            color: v-bind(lightMainColor);
-            filter: brightness(1.2);
-          }
-
-          .divider {
-            opacity: 0.4;
-          }
+          opacity: 0.65;
+          color: v-bind(lightMainColor);
         }
 
         .song-extra-info {
           margin-top: 8px;
         }
       }
-    }
-  }
-
-  @keyframes scroll {
-    0% {
-      transform: translateX(0);
-    }
-    25% {
-      transform: translateX(0);
-    }
-    100% {
-      transform: translateX(-50%);
     }
   }
 
@@ -1711,148 +1490,71 @@ onUnmounted(() => {
 }
 
 .float-action {
+  --tool-inset: 20px;
+  --tool-bottom: calc(var(--play-bottom-height) + 60px);
+  --skin-tint: v-bind(lightMainColor);
   position: absolute;
-  z-index: 5;
-  transition:
-    opacity 0.5s ease,
-    transform 0.5s ease;
-  &.idle {
-    opacity: 0;
-    transform: translateY(20px);
-    pointer-events: none;
+  z-index: 6;
+  right: var(--tool-inset);
+  bottom: var(--tool-bottom);
+  width: 50px;
+  height: 50px;
+  color: #f7f8fa;
+  transition: opacity 180ms ease;
+
+  &.idle:not(:has(:focus-visible)) { opacity: 0; pointer-events: none; }
+  &.with-float-ball { --tool-inset: 60px; }
+  button:focus-visible { outline: 2px solid #c4e8dc; outline-offset: 3px; }
+}
+.skin-btn {
+  width: 100%; height: 100%; padding: 0; display: grid; place-items: center;
+  border-radius: 50%; border: 1px solid rgb(255 255 255 / 63%);
+  color: rgb(255 255 255 / 90%); background: rgb(255 255 255 / 15%); cursor: pointer;
+  backdrop-filter: blur(20px);
+  transition: background-color 220ms ease, box-shadow 280ms ease, transform 240ms ease;
+  &:hover, &[aria-expanded='true'] {
+    background: rgb(255 255 255 / 25%);
+    box-shadow: 0 8px 28px rgb(0 0 0 / 15%), 0 0 20px color-mix(in srgb, var(--skin-tint) 36%, transparent);
   }
-  --bottom-height: 60px;
-  right: 20px;
-  bottom: calc(var(--bottom-height) + var(--play-bottom-height));
-  .skin-btn {
-    backdrop-filter: blur(20px);
-    background: rgba(255, 255, 255, 0.15);
-    // box-shadow:
-    //   0 8px 32px 0 rgba(0, 0, 0, 0.1),
-    //   0 0 20px v-bind(lightMainColor),
-    //   inset 0 0 0 1px rgba(255, 255, 255, 0.2);
-    border: 1px solid rgba(255, 255, 255, 0.628);
-    // border: none;
-    height: 50px;
-    width: 50px;
-    border-radius: 50%;
-    cursor: pointer;
-
-    /* 弹性过渡效果 */
-    transition: all 0.4s cubic-bezier(0.34, 1.56, 0.64, 1);
-
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: rgba(255, 255, 255, 0.9);
-    font-size: 14px;
-    font-weight: 500;
-    letter-spacing: 1px;
-
-    &:hover {
-      // transform: translateY(-2px);
-      background-color: rgba(255, 255, 255, 0.25);
-      box-shadow:
-        0 12px 40px 0 rgba(0, 0, 0, 0.15),
-        0 0 30px v-bind(lightMainColor),
-        inset 0 0 0 1px rgba(255, 255, 255, 0.4);
-    }
-
-    &:active {
-      transform: translateY(1px) scale(0.92);
-      box-shadow:
-        0 4px 10px 0 rgba(0, 0, 0, 0.1),
-        0 0 10px v-bind(lightMainColor),
-        inset 0 0 0 1px rgba(255, 255, 255, 0.1);
-      transition: all 0.1s ease;
-    }
-  }
-
-  .settings-panel {
-    max-height: calc(
-      100vh - 40px - 2.25rem - 70px - calc(var(--bottom-height) + var(--play-bottom-height))
-    );
-    display: flex;
-    flex-direction: column;
-    position: absolute;
-    bottom: 70px;
-    right: 0;
-    width: 340px;
-    background: rgb(30 30 30 / 29%);
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
-    border-radius: 24px;
-    padding: 20px;
-    box-shadow:
-      0 20px 50px rgba(0, 0, 0, 0.4),
-      0 0 0 1px rgba(255, 255, 255, 0.1);
-    transform-origin: bottom right;
-    z-index: 100;
-  }
+  &:active { transform: scale(.92); }
+}
+.settings-panel, .health-summary {
+  position: absolute;
+  right: 0; bottom: calc(100% + 20px);
+  box-sizing: border-box; color: #fff; background: rgb(30 30 30 / 36%);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 20px 50px rgb(0 0 0 / 40%), 0 0 0 1px rgb(255 255 255 / 10%);
+  transform-origin: bottom right;
+}
+.settings-panel {
+  display: flex; flex-direction: column;
+  width: min(380px, calc(100cqw - var(--tool-inset) - 16px));
+  max-height: calc(100cqh - var(--tool-bottom) - 104px);
+  border-radius: 24px; overflow: hidden; color-scheme: dark;
+}
+.settings-heading {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 16px 20px 2px;
+  strong { font-size: 18px; font-weight: 600; }
+  button { display: grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
+  button:hover { background: rgb(255 255 255 / 10%); }
+}
+.health-summary {
+  display: flex; align-items: center; gap: 8px;
+  width: max-content; max-width: calc(100vw - var(--tool-inset) - 16px);
+  border-radius: 8px; padding: 4px 6px 4px 10px; font-size: 12px; line-height: 1.5;
+  > .t-icon { color: #f2c77e; flex: none; }
+  button { display: inline-flex; align-items: center; gap: 2px; flex: none; min-height: 28px; padding-inline: 5px; border: 0; border-radius: 4px; color: #bcdfd3; background: transparent; font: inherit; cursor: pointer; }
+  button:hover { background: rgb(255 255 255 / 8%); }
+}
+.personalization-pop-enter-active { transition: transform 340ms cubic-bezier(.34, 1.56, .64, 1), opacity 230ms ease-out; }
+.personalization-pop-leave-active { transition: transform 220ms ease-in, opacity 200ms ease-in; pointer-events: none; }
+.personalization-pop-enter-from, .personalization-pop-leave-to { opacity: 0; transform: translateY(20px) scale(.95); }
+@media (prefers-reduced-motion: reduce) {
+  .float-action, .skin-btn, .personalization-pop-enter-active, .personalization-pop-leave-active { transition: none; }
+  .skin-btn:active { transform: none; }
 }
 
-.fade-up-enter-active,
-.fade-up-leave-active {
-  transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
-}
-
-.fade-up-enter-from,
-.fade-up-leave-to {
-  opacity: 0;
-  transform: translateY(20px) scale(0.95);
-}
-
-@keyframes rotateRecord {
-  0% {
-    transform: rotate(0deg);
-  }
-
-  100% {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes vinylShine {
-  0% {
-    opacity: 0.1;
-    transform: rotate(0deg) scale(1);
-  }
-
-  50% {
-    opacity: 0.2;
-    transform: rotate(180deg) scale(1.1);
-  }
-
-  100% {
-    opacity: 0.1;
-    transform: rotate(360deg) scale(1);
-  }
-}
-
-@keyframes labelShine {
-  0% {
-    opacity: 0.05;
-    transform: rotate(0deg);
-  }
-
-  25% {
-    opacity: 0.15;
-  }
-
-  50% {
-    opacity: 0.1;
-    transform: rotate(180deg);
-  }
-
-  75% {
-    opacity: 0.15;
-  }
-
-  100% {
-    opacity: 0.05;
-    transform: rotate(360deg);
-  }
-}
 </style>
 
 <style lang="scss">

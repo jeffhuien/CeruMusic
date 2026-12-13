@@ -1,7 +1,11 @@
 <script setup lang="ts">
-import { ref, watch, reactive } from 'vue'
-import { useMessage, useDialog } from 'naive-ui'
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { ref, watch, reactive, onBeforeUnmount } from 'vue'
+import { readLocalMusicMetadata } from '@renderer/utils/localMusicMetadata'
+import { useDialog } from 'naive-ui'
+import { MessagePlugin } from '@renderer/plugin/notifications'
 import { SearchIcon } from 'tdesign-icons-vue-next'
+import { lyricFormats, type BuiltinLyricFormat } from '@common/lyricFormats'
 
 const props = defineProps<{
   show: boolean
@@ -10,7 +14,7 @@ const props = defineProps<{
 
 const emit = defineEmits(['update:show', 'saved'])
 
-const message = useMessage()
+const message = MessagePlugin
 const dialog = useDialog()
 const activeTab = ref('edit')
 const loading = ref(false)
@@ -26,37 +30,45 @@ const formModel = reactive({
   img: ''
 })
 
-const lyricFormat = ref<'standard' | 'word-by-word'>('standard')
+const lyricFormat = ref<BuiltinLyricFormat>('enhanced-lrc')
 const searchKeyword = ref('')
 const searchResults = ref<any[]>([])
 const searching = ref(false)
 
-// Initialize form when song changes or modal opens
+let metadataLoad = 0
+onBeforeUnmount(() => {
+  metadataLoad++
+})
 watch(
-  () => props.show,
-  (val) => {
-    if (val && props.song) {
-      // Reset form
-      formModel.name = props.song.name || ''
-      formModel.singer = props.song.singer || ''
-      formModel.albumName = props.song.albumName || ''
-      formModel.year = props.song.year || ''
-      formModel.genre = props.song.genre || ''
-      formModel.img = props.song.img || ''
-      formModel.lrc = props.song.lrc || ''
-
-      // Load full lyrics
-      const api = (window as any).api
-      api.localMusic.getLyric(props.song.songmid).then((lrc: string) => {
-        if (lrc) formModel.lrc = lrc
-      })
-
-      // Initialize search keyword
-      searchKeyword.value = props.song.name || ''
-      searchResults.value = []
-      activeTab.value = 'edit'
+  () => [props.show, props.song?.songmid] as const,
+  async ([show, id]) => {
+    const request = ++metadataLoad
+    if (!show || id == null) return
+    loading.value = true
+    Object.assign(formModel, {
+      name: '',
+      singer: '',
+      albumName: '',
+      year: '',
+      genre: '',
+      lrc: '',
+      img: ''
+    })
+    searchKeyword.value = props.song.name || ''
+    searchResults.value = []
+    activeTab.value = 'edit'
+    try {
+      const metadata = await readLocalMusicMetadata(String(id))
+      if (request !== metadataLoad) return
+      Object.assign(formModel, metadata, { year: metadata.year ? String(metadata.year) : '' })
+    } catch (error) {
+      if (request === metadataLoad)
+        message.error(error instanceof Error ? error.message : '读取标签失败')
+    } finally {
+      if (request === metadataLoad) loading.value = false
     }
-  }
+  },
+  { immediate: true }
 )
 
 const handleClose = () => {
@@ -106,10 +118,10 @@ const urlToBase64 = (url: string): Promise<string | null> => {
 }
 
 const handleSave = async () => {
-  if (!props.song?.path) return
+  if (!props.song?.path || loading.value) return
   saving.value = true
   try {
-    const api = (window as any).api
+    const api = (desktopBridge as any).api
     const res = await api.localMusic.writeTags(
       props.song.path,
       {
@@ -184,7 +196,7 @@ const handleSearch = async () => {
     // We can run source searches in parallel for better performance
     const searchPromises = sources.map(async (src) => {
       try {
-        const res = await (window as any).api.music.requestSdk('search', {
+        const res = await (desktopBridge as any).api.music.requestSdk('search', {
           source: src,
           keyword: kw,
           page: 1,
@@ -202,7 +214,7 @@ const handleSearch = async () => {
             if (!item?.img) {
               itemsWithIndex.push({ item, index })
               tasks.push(
-                (window as any).api.music.requestSdk('getPic', {
+                (desktopBridge as any).api.music.requestSdk('getPic', {
                   source: src,
                   songInfo: item
                 })
@@ -262,7 +274,7 @@ const applyResult = async (item: any) => {
     } else {
       // Try to fetch image if missing
       try {
-        const pic = await (window as any).api.music.requestSdk('getPic', {
+        const pic = await (desktopBridge as any).api.music.requestSdk('getPic', {
           source: item.source,
           songInfo: item
         })
@@ -275,10 +287,10 @@ const applyResult = async (item: any) => {
 
     // Fetch lyrics
     try {
-      const lyricRes = await (window as any).api.music.requestSdk('getLyric', {
+      const lyricRes = await (desktopBridge as any).api.music.requestSdk('getLyric', {
         source: item.source,
         songInfo: toRaw(item),
-        useFormat: lyricFormat.value === 'word-by-word' ? 'word-by-word' : null
+        useFormat: lyricFormat.value
       })
 
       if (typeof lyricRes === 'string') {
@@ -371,11 +383,14 @@ const applyResult = async (item: any) => {
             <n-input
               v-model:value="formModel.lrc"
               type="textarea"
-              placeholder="输入LRC歌词内容"
+              placeholder="粘贴 LRC、逐字 LRC / SPL、TTML、QRC、YRC、LYS、LYL 或 LQE 歌词，播放时自动识别"
               :autosize="{ minRows: 6, maxRows: 12 }"
               style="font-family: monospace; font-size: 12px"
             />
           </n-form-item>
+          <p class="lyric-help">
+            歌词按原文保存，播放时自动识别格式。内置支持的格式无需转换插件；其他格式由已安装的歌词插件处理。
+          </p>
         </n-form>
       </n-tab-pane>
 
@@ -395,10 +410,11 @@ const applyResult = async (item: any) => {
 
           <div class="options">
             <span class="label">歌词格式：</span>
-            <n-radio-group v-model:value="lyricFormat" size="small">
-              <n-radio-button value="standard">标准LRC</n-radio-button>
-              <n-radio-button value="word-by-word">逐字LRC</n-radio-button>
-            </n-radio-group>
+            <n-select
+              v-model:value="lyricFormat"
+              :options="lyricFormats.map(({ value, label }) => ({ value, label }))"
+              style="width: 300px"
+            />
           </div>
         </div>
 
@@ -452,6 +468,11 @@ const applyResult = async (item: any) => {
 </template>
 
 <style scoped lang="scss">
+.lyric-help {
+  color: var(--td-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
 .edit-layout {
   display: flex;
   gap: 24px;

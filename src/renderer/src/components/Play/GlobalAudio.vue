@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { desktopBridge } from '@renderer/services/desktopBridge'
 import {
   onMounted,
   onUnmounted,
@@ -13,9 +14,12 @@ import { ControlAudioStore } from '@renderer/store/ControlAudio'
 import { useEqualizerStore } from '@renderer/store/Equalizer'
 import { useAudioEffectsStore } from '@renderer/store/AudioEffects'
 import { useAudioOutputStore } from '@renderer/store/audioOutput'
+import { useDlnaStore } from '@renderer/store/dlna'
 import { storeToRefs } from 'pinia'
 import AudioManager from '@renderer/utils/audio/audioManager'
-import { crossfadeState } from '@renderer/utils/audio/crossfade'
+import { useKaraokePlayback } from '@renderer/utils/audio/karaokePlayback'
+import { crossfadeManager, crossfadeState } from '@renderer/utils/audio/crossfade'
+import { useAppBackground } from '@renderer/composables/useAppBackground'
 
 type AudioSlot = 'A' | 'B'
 
@@ -33,6 +37,9 @@ provide('audioSubscribe', audioStore.subscribe)
 
 // 判断事件是否来自当前活跃槽
 const isPrimarySlot = (slot: AudioSlot) => audioStore.Audio.primarySlot === slot
+const dlna = useDlnaStore()
+useKaraokePlayback(audioARef, () => audioStore.Audio.srcA, () => isPrimarySlot('A') && !dlna.currentDevice)
+useKaraokePlayback(audioBRef, () => audioStore.Audio.srcB, () => isPrimarySlot('B') && !dlna.currentDevice)
 
 // 应用均衡器设置
 const applyGlobalEQ = (el: HTMLAudioElement) => {
@@ -266,6 +273,11 @@ const handleSeeked = (slot: AudioSlot): void => {
   audioStore.publish('seeked')
 }
 
+const handleTimeUpdate = (slot: AudioSlot): void => {
+  if (!isPrimarySlot(slot) || audioStore.Audio.audio?.paused) return
+  audioStore.publish('timeupdate')
+}
+
 const handlePlay = (slot: AudioSlot): void => {
   const el = slot === 'A' ? audioARef.value : audioBRef.value
   // 确保 AudioContext 处于运行状态
@@ -286,18 +298,49 @@ const handlePlay = (slot: AudioSlot): void => {
 }
 
 let rafId: number | null = null
+let backgroundIntervalId: number | null = null
+const { isAppBackground } = useAppBackground()
+
+const progressTick = (): void => {
+  const activeEl = audioStore.Audio.audio
+  if (activeEl && !activeEl.paused) {
+    audioStore.setCurrentTime(activeEl.currentTime || 0)
+  }
+}
+
+const stopProgressDriver = (): void => {
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId)
+    rafId = null
+  }
+  if (backgroundIntervalId !== null) {
+    clearInterval(backgroundIntervalId)
+    backgroundIntervalId = null
+  }
+}
+
 const startSetupInterval = (): void => {
-  if (rafId !== null) return
+  if (rafId !== null || backgroundIntervalId !== null) return
+  if (isAppBackground.value) {
+    // 后台（最小化 / 隐藏到托盘）：进度发布降为 1s 一次，避免 rAF 全速空转
+    backgroundIntervalId = window.setInterval(progressTick, 1000)
+    return
+  }
   const onFrame = () => {
-    const activeEl = audioStore.Audio.audio
-    if (activeEl && !activeEl.paused) {
-      audioStore.publish('timeupdate')
-      audioStore.setCurrentTime(activeEl.currentTime || 0)
-    }
+    progressTick()
     rafId = requestAnimationFrame(onFrame)
   }
   rafId = requestAnimationFrame(onFrame)
 }
+
+// 前后台切换时重建驱动：前台 rAF 全速，后台降为 1s 定时器
+watch(isAppBackground, () => {
+  stopProgressDriver()
+  const activeEl = audioStore.Audio.audio
+  if (activeEl && !activeEl.paused) {
+    startSetupInterval()
+  }
+})
 
 const handlePause = (slot: AudioSlot): void => {
   if (!isPrimarySlot(slot)) return
@@ -338,8 +381,9 @@ const handleCanPlay = (slot: AudioSlot): void => {
 }
 
 onUnmounted(() => {
+  crossfadeManager.cancel()
   try {
-    window.api.pingService.stop()
+    desktopBridge.api.pingService.stop()
   } catch {}
   if (rafId !== null) {
     try {
@@ -357,7 +401,6 @@ onUnmounted(() => {
       el.load()
     } catch {}
   }
-  audioStore.clearAllSubscribers()
 })
 </script>
 
@@ -369,6 +412,7 @@ onUnmounted(() => {
       crossorigin="anonymous"
       preload="auto"
       :src="audioStore.Audio.srcA"
+      @timeupdate="handleTimeUpdate('A')"
       @seeked="handleSeeked('A')"
       @play="handlePlay('A')"
       @pause="handlePause('A')"
@@ -383,6 +427,7 @@ onUnmounted(() => {
       crossorigin="anonymous"
       preload="auto"
       :src="audioStore.Audio.srcB"
+      @timeupdate="handleTimeUpdate('B')"
       @seeked="handleSeeked('B')"
       @play="handlePlay('B')"
       @pause="handlePause('B')"

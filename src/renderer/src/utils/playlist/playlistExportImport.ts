@@ -1,3 +1,5 @@
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { normalizeMusicItems } from '@common/musicItem'
 import type { SongList } from '@renderer/types/audio'
 import CryptoJS from 'crypto-js'
 
@@ -11,7 +13,7 @@ const SECRET_KEY = 'CeruMusic-PlaylistSecretKey'
  */
 export function encryptPlaylist(data: SongList[]): string {
   try {
-    const jsonString = JSON.stringify(data)
+    const jsonString = JSON.stringify(normalizeMusicItems(data))
     const encrypted = CryptoJS.AES.encrypt(jsonString, SECRET_KEY).toString()
     return encrypted
   } catch (error) {
@@ -28,7 +30,7 @@ export function encryptPlaylist(data: SongList[]): string {
 export function decryptPlaylist(encryptedData: string): SongList[] {
   try {
     const decrypted = CryptoJS.AES.decrypt(encryptedData, SECRET_KEY).toString(CryptoJS.enc.Utf8)
-    return JSON.parse(decrypted) as SongList[]
+    return normalizeMusicItems(JSON.parse(decrypted))
   } catch (error) {
     console.error('解密播放列表失败:', error)
     throw new Error('解密播放列表失败或数据格式不正确')
@@ -57,7 +59,7 @@ function getExtFromPath(p: string): string {
  * 从系统路径导入播放列表（支持 .cmpl/.cpl）
  */
 export async function importPlaylistFromPath(path: string): Promise<SongList[]> {
-  const buf = await (window as any).api.file.readFile(path)
+  const buf = await (desktopBridge as any).api.file.readFile(path)
   const ext = getExtFromPath(path)
   if (ext === 'cpl') {
     const text = new TextDecoder().decode(buf)
@@ -77,7 +79,8 @@ export async function importPlaylistFromPath(path: string): Promise<SongList[]> 
  */
 export async function exportPlaylistToFile(
   playlist: SongList[],
-  customFileName?: string
+  customFileName?: string,
+  format: 'cmpl' | 'cpl' = 'cmpl'
 ): Promise<string> {
   try {
     if (!playlist || playlist.length === 0) {
@@ -86,9 +89,9 @@ export async function exportPlaylistToFile(
 
     const encryptedData = encryptPlaylist(playlist)
     const fileName =
-      customFileName || `cerumusic-playlist-${new Date().toISOString().slice(0, 10)}.cmpl`
+      customFileName || `cerumusic-playlist-${new Date().toISOString().slice(0, 10)}.${format}`
 
-    const blob = await gzipString(encryptedData)
+    const blob = format === 'cmpl' ? await gzipString(encryptedData) : new Blob([encryptedData], {type:'text/plain'})
 
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')

@@ -1,0 +1,44 @@
+{
+  "manifest": {
+    "manifestVersion": 2,
+    "id": "example.first-plugin",
+    "name": "我的第一个插件",
+    "version": "0.1.0",
+    "engines": {
+      "hostApi": "^2.0.0",
+      "logicRuntime": "ceru-js@1",
+      "uiSchema": "^1.0.0"
+    },
+    "modules": {
+      "logic": {
+        "entry": "logic.main",
+        "activation": ["onCommand:hello", "onProvider:catalog"]
+      },
+      "surfaces": [
+        { "id": "counter", "kind": "schema", "entry": "schema.counter" }
+      ]
+    },
+    "contributes": {
+      "commands": [
+        { "id": "hello", "title": "问候一次", "action": "hello" }
+      ],
+      "providers": [
+        {
+          "id": "catalog",
+          "name": "我的曲库",
+          "protocols": ["music.search@1", "music.resolve@1"],
+          "connectionMode": "none"
+        }
+      ],
+      "settingsPages": [
+        { "id": "counter", "title": "问候计数", "view": "counter" }
+      ]
+    },
+    "permissions": []
+  },
+  "entries": { "logic.main": "src/index.ts" },
+  "resources": {
+    "schema.counter": { "path": "ui/counter.json", "type": "json" }
+  },
+  "output": "dist/plugin.js"
+}

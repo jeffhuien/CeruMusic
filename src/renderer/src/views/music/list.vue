@@ -1,12 +1,20 @@
 <script setup lang="ts">
-import { calculateBestQuality, QUALITY_ORDER } from '@common/utils/quality'
+import AccountCollections from '@renderer/components/AccountCollections.vue'
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { songKey } from '@common/musicItem'
+import { calculateBestQuality } from '@common/utils/quality'
+import PlaylistLoadError from '@renderer/components/Music/PlaylistLoadError.vue'
+import { playlistLoadErrorMessage } from '@renderer/utils/playlist/loadError'
+import { readPluginPlaylistRef } from '@renderer/services/pluginPlaybackBridge'
+import { pluginQualityOrder, batchQualityChoices } from '@renderer/utils/pluginQuality'
 import { cloudSongListAPI, type CloudSongDto } from '@renderer/api/cloudSongList'
 import songListAPI from '@renderer/api/songList'
 import { LocalUserDetailStore } from '@renderer/store/LocalUserDetail'
 import { useSettingsStore } from '@renderer/store/Settings'
 import { useGlobalPlayStatusStore } from '@renderer/store/GlobalPlayStatus'
 import { createQualityDialog, downloadSingleSong } from '@renderer/utils/audio/download'
-import { mapCloudSongToLocal, mapSongsToCloud } from '@renderer/utils/playlist/cloudList'
+import { mapCloudSongToLocal } from '@renderer/utils/playlist/cloudList'
+import { changePlaylistTracks } from '@renderer/services/playlistTrackChanges'
 import type { SongList } from '@common/types/songList'
 import {
   handleSyncToCloudHelper,
@@ -25,7 +33,8 @@ import {
   SearchIcon,
   MapAimingIcon
 } from 'tdesign-icons-vue-next'
-import { DialogPlugin, MessagePlugin } from 'tdesign-vue-next'
+import { DialogPlugin } from 'tdesign-vue-next'
+import { MessagePlugin } from '@renderer/plugin/notifications'
 import {
   computed,
   h,
@@ -40,20 +49,7 @@ import {
 import { useRoute } from 'vue-router'
 import shareAPI from '@renderer/api/share'
 
-interface MusicItem {
-  singer: string
-  name: string
-  albumName: string
-  albumId: number
-  source: string
-  interval: string
-  songmid: number
-  img: string
-  lrc: null | string
-  types: string[]
-  _types: Record<string, any>
-  typeUrl: Record<string, any>
-}
+type MusicItem = import('@common/musicItem').MusicItem
 
 const settingsStore = useSettingsStore()
 const { settings } = storeToRefs(settingsStore)
@@ -71,9 +67,16 @@ const LocalUserDetail = LocalUserDetailStore()
 const songs = ref<MusicItem[]>([])
 const loading = ref(true)
 const loadingMore = ref(false)
+const networkLoadError = ref('')
+let retryNetworkFromStart = true
 const hasMore = ref(true)
 const currentPage = ref(1)
+const networkNextCursor = ref<string | undefined>(undefined)
 const pageSize = 50
+/** 音源分页异常保护:整页没有新增歌曲时连续计数,达到阈值就停止翻页。 */
+let networkBarrenPages = 0
+/** 拉全量分页(播放全部 / 导入 / 同步)时的页数安全阀,防止音源分页异常导致死循环。 */
+const MAX_PREFETCH_PAGES = 300
 const currentSong = ref<MusicItem | null>(null)
 const isPlaying = ref(false)
 const playlistInfo = ref({
@@ -110,11 +113,7 @@ const hasCurrentPlayingSong = computed(() => {
   ) {
     return false
   }
-  return displaySongs.value.some(
-    (s) =>
-      String(s.songmid) === String(currentPlayingSongInfo.value!.songmid) &&
-      s.source === currentPlayingSongInfo.value!.source
-  )
+  return displaySongs.value.some((s) => songKey(s) === songKey(currentPlayingSongInfo.value))
 })
 
 const showLocateCurrentBtn = ref(false)
@@ -179,7 +178,7 @@ const locateCurrentSong = () => {
       locateScrollFallbackTimer = null
     }, 800)
     songListRef.value.scrollToSong(
-      currentPlayingSongInfo.value.songmid,
+      songKey(currentPlayingSongInfo.value),
       currentPlayingSongInfo.value.source
     )
   }
@@ -266,11 +265,18 @@ const isPlaylistShare = computed(() => {
 })
 
 // 获取歌单歌曲列表
+const favoritesCollectionId=ref<string|null>(null)
+watch(()=>[route.params.id,isLocalPlaylist.value],async(_value,_previous,onCleanup)=>{
+  let current=true;onCleanup(()=>{current=false});favoritesCollectionId.value=null
+  if(!isLocalPlaylist.value)return
+  try{const result=await desktopBridge.api.songList.getFavoritesId();if(current && result.success)favoritesCollectionId.value=result.data??null}catch{}
+},{immediate:true})
 const bgImageLoaded = ref(false)
 const bgImageFromRoute = ref(false)
 
 const fetchPlaylistSongs = async () => {
   try {
+    networkLoadError.value = ''
     loading.value = true
     // 如果已经通过路由加载了背景，则不再重置加载状态
     // 我们在这里完全不重置 bgImageLoaded
@@ -343,7 +349,8 @@ const fetchPlaylistSongs = async () => {
 const fetchLocalPlaylistSongs = async () => {
   try {
     // 调用本地歌单API获取歌曲列表
-    const result = await window.api.songList.getSongs(playlistInfo.value.id)
+    const playlistId = playlistInfo.value.id
+    const result = await desktopBridge.api.songList.getSongs(playlistId)
 
     if (result.success && result.data) {
       songs.value = result.data
@@ -352,7 +359,7 @@ const fetchLocalPlaylistSongs = async () => {
       playlistInfo.value.total = songs.value.length
 
       // 获取歌单详细信息
-      const playlistResult = await window.api.songList.getById(playlistInfo.value.id)
+      const playlistResult = await desktopBridge.api.songList.getById(playlistId)
       if (playlistResult.success && playlistResult.data) {
         const playlist = playlistResult.data
 
@@ -511,8 +518,9 @@ const fetchPlaylistShareSongs = async (reset = false) => {
       playlistShareNextPos.value = lastSong.pos
     }
 
+    // 空页兜底:返回空页说明确实到底了,避免调用方(导入 / 播放全部)的分页循环空转。
     const total = detail.playlist.total || 0
-    hasMore.value = songs.value.length < total
+    hasMore.value = pageSongs.length > 0 && songs.value.length < total
   } catch (error: any) {
     console.error('获取分享歌单失败:', error)
     MessagePlugin.error('获取分享歌单失败: ' + (error.message || '未知错误'))
@@ -587,8 +595,11 @@ const checkCloudSync = async () => {
 
         // 原子化更新本地数据库（先清空再添加，确保一致性）
         // 注意：对于超大歌单（如8000首），这可能会有短暂的IO耗时
-        await window.api.songList.clearSongs(playlistInfo.value.id)
-        await window.api.songList.addSongs(playlistInfo.value.id, localMappedSongs)
+        const replaced = await desktopBridge.api.songList.replaceSongs(
+          playlistInfo.value.id,
+          localMappedSongs
+        )
+        if (!replaced.success) throw new Error(replaced.error || '保存云端歌单失败，本地数据已保留')
 
         const newMeta = await syncLocalMetaWithCloudUpdate(
           playlistInfo.value.id,
@@ -639,13 +650,16 @@ const fetchNetworkPlaylistSongs = async (reset = false) => {
 
     if (reset) {
       currentPage.value = 1
+      networkNextCursor.value = undefined
       hasMore.value = true
       songs.value = []
+      networkBarrenPages = 0
       loading.value = true
     } else {
       if (!hasMore.value) return
       loadingMore.value = true
     }
+    networkLoadError.value = ''
 
     // 检查是否是排行榜 (ID通常包含 source 前缀且在 leaderboard 列表中)
     // 这里简单通过 ID 格式判断，或者让调用方传入 type
@@ -663,22 +677,51 @@ const fetchNetworkPlaylistSongs = async (reset = false) => {
       id = id.replace(/^.*__/, '')
       console.log(id)
     }
-    const result = (await window.api.music.requestSdk(
+    const resource = playlistInfo.value.isLeaderboard
+      ? undefined
+      : readPluginPlaylistRef(route.query.resourceRef, id, playlistInfo.value.source)
+    const result = (await desktopBridge.api.music.requestSdk(
       method as 'getPlaylistDetail' | 'getLeaderboardDetail',
       {
         source: playlistInfo.value.source,
         id,
-        page: currentPage.value
+        page: currentPage.value,
+        ref: resource,
+        cursor: resource ? networkNextCursor.value : undefined
       }
     )) as any
+    if (result?.error) throw new Error(String(result.error))
+    if (!result || !Array.isArray(result.list))
+      throw new Error('音源未返回有效的歌曲列表，请重试或更换音源')
+    if (resource && result.nextCursor && result.nextCursor === networkNextCursor.value)
+      throw new Error('音源返回了重复的分页游标，请重试')
     console.log(result)
     const limit = Number(result?.limit ?? pageSize)
     const apiTotal = Number(result?.total ?? 0)
 
     if (result && Array.isArray(result.list)) {
       const newList = result.list
-      const existed = new Set(songs.value.map((s) => s.songmid))
-      const filtered = newList.filter((item: any) => !existed.has(item.songmid))
+      const identity = (song: MusicItem) => {
+        const resource = song.pluginResource
+        return JSON.stringify(
+          resource
+            ? [
+                resource.pluginId,
+                resource.providerId,
+                resource.connectionId,
+                resource.kind,
+                resource.id
+              ]
+            : [song.source, song.songmid]
+        )
+      }
+      const existed = new Set(songs.value.map(identity))
+      const filtered = newList.filter((item: MusicItem) => {
+        const key = identity(item)
+        if (existed.has(key)) return false
+        existed.add(key)
+        return true
+      })
       const appendedCount = filtered.length
 
       if (reset) {
@@ -692,14 +735,14 @@ const fetchNetworkPlaylistSongs = async (reset = false) => {
 
       // 如果API返回了歌单详细信息，更新歌单信息
       if (result.info) {
-        // 忽略接口返回的封面，强制使用路由传递的封面
+        // Native plugin navigation may only supply a ResourceRef; use its provider metadata.
         const currentCover = playlistInfo.value.cover
 
         playlistInfo.value = {
           ...playlistInfo.value,
           title: result.info.name || playlistInfo.value.title,
           author: result.info.author || playlistInfo.value.author,
-          cover: currentCover, // 始终保持原有封面（即路由传过来的）
+          cover: currentCover || result.info.img || '',
           total: Number(apiTotal || result.info.total || playlistInfo.value.total || 0),
           desc: result.info.desc || ''
         }
@@ -708,7 +751,15 @@ const fetchNetworkPlaylistSongs = async (reset = false) => {
       // 更新分页状态
       currentPage.value += 1
       const total = Number(apiTotal || result.info?.total || playlistInfo.value.total || 0)
-      if (total > 0) {
+      // 音源分页异常保护:整页都是已存在的歌曲(重复页 / 去重后为空)时 songs.length 追不上 total,
+      // 继续翻页就是死循环(导入 700+ 首的歌单踩过)。连续两页没有新增歌曲即停止。
+      networkBarrenPages = appendedCount === 0 ? networkBarrenPages + 1 : 0
+      if (networkBarrenPages >= 2) {
+        hasMore.value = false
+      } else if (resource) {
+        networkNextCursor.value = result.nextCursor
+        hasMore.value = Boolean(result.nextCursor)
+      } else if (total > 0) {
         hasMore.value = songs.value.length < total
       } else {
         hasMore.value = appendedCount > 0 && newList.length >= limit
@@ -718,6 +769,8 @@ const fetchNetworkPlaylistSongs = async (reset = false) => {
     }
   } catch (error) {
     console.error('获取网络歌单失败:', error)
+    networkLoadError.value = playlistLoadErrorMessage(error)
+    retryNetworkFromStart = reset
     if (reset) songs.value = []
     hasMore.value = false
   } finally {
@@ -729,13 +782,24 @@ const fetchNetworkPlaylistSongs = async (reset = false) => {
   }
 }
 
+const retryNetworkPlaylist = async () => {
+  if (loading.value || loadingMore.value) return
+  if (retryNetworkFromStart) {
+    loading.value = true
+    await fetchNetworkPlaylistSongs(true)
+  } else {
+    hasMore.value = true
+    await fetchNetworkPlaylistSongs(false)
+  }
+}
+
 // 获取歌曲封面
 async function setPic(offset: number, source: string) {
   for (let i = offset; i < songs.value.length; i++) {
     const tempImg = songs.value[i].img
     if (tempImg) continue
     try {
-      const url = await window.api.music.requestSdk('getPic', {
+      const url = await desktopBridge.api.music.requestSdk('getPic', {
         source,
         songInfo: toRaw(songs.value[i])
       })
@@ -783,7 +847,7 @@ const handleDownloadBatch = async (batchSongs: any[]) => {
   }
 
   // 1. 收集所有可能的音质选项
-  const allPossibleTypes = QUALITY_ORDER.map((t) => ({ type: t, size: '' }))
+  const allPossibleTypes = batchQualityChoices(batchSongs)
 
   // 2. 弹出音质选择框
   const userQuality = await createQualityDialog(
@@ -800,7 +864,7 @@ const handleDownloadBatch = async (batchSongs: any[]) => {
     // 3. 计算每首歌的最佳匹配音质
     let qualityToUse = userQuality
     if (s.types && s.types.length > 0) {
-      const best = calculateBestQuality(s.types, userQuality)
+      const best = calculateBestQuality(s.types, userQuality, pluginQualityOrder(s.source))
       if (best) qualityToUse = best
     }
 
@@ -819,11 +883,13 @@ const handleDownloadBatch = async (batchSongs: any[]) => {
   }
 
   try {
-    await window.api.music.requestSdk('downloadBatchSongs', {
+    const results=await desktopBridge.api.music.requestSdk('downloadBatchSongs', {
       source: batchSongs[0]?.source || 'wy',
       tasks
     })
-    MessagePlugin.success(`已添加 ${tasks.length} 首歌曲到下载队列`)
+    const count=results.filter((row:any)=>row.success).length
+    if(count)MessagePlugin.success(`已添加 ${count} 首歌曲到下载队列`)
+    else if(results.length)MessagePlugin.error(results[0]?.error||'批量添加下载任务失败')
   } catch (err) {
     console.error('Batch download failed:', err)
     MessagePlugin.error('批量添加下载任务失败')
@@ -836,50 +902,8 @@ const handlePlayBatchSelected = (batchSongs: any[]) => {
   }
   replacePlaylist(batchSongs as any[], false)
 }
-const handleAddBatchToSongList = async (batchSongs: MusicItem[], playlist: SongList) => {
-  if (!batchSongs || batchSongs.length === 0) {
-    MessagePlugin.warning('未选择歌曲')
-    return
-  }
-  try {
-    const rawSongs = batchSongs.map((song) => toRaw(song) as any)
-    const cloudSongs = mapSongsToCloud(rawSongs as any[])
-
-    if (playlist.meta?.isCloudOnly && playlist.meta?.cloudId) {
-      await cloudSongListAPI.addSongsToList(playlist.meta.cloudId, cloudSongs)
-      MessagePlugin.success(`已将 ${batchSongs.length} 首歌曲添加到云端歌单"${playlist.name}"`)
-      return
-    }
-
-    const result = await songListAPI.addSongs(playlist.id, rawSongs as any)
-    if (result.success) {
-      const added = (result.data && (result.data as any).added) ?? batchSongs.length
-      MessagePlugin.success(`已将 ${added} 首歌曲添加到歌单"${playlist.name}"`)
-
-      if (playlist.meta?.cloudId && playlist.meta?.isSynced) {
-        try {
-          const res = await cloudSongListAPI.addSongsToList(playlist.meta.cloudId, cloudSongs)
-          if (res && res.updatedAt) {
-            const newMeta = await syncLocalMetaWithCloudUpdate(
-              playlist.id,
-              playlist.meta,
-              res.updatedAt
-            )
-            playlist.meta = { ...playlist.meta, ...newMeta, localUpdatedAt: res.updatedAt }
-          }
-        } catch (e: any) {
-          console.error('同步添加到云端失败:', e)
-          MessagePlugin.warning('本地添加成功，但同步云端失败: ' + (e.message || '未知错误'))
-        }
-      }
-    } else {
-      MessagePlugin.error(result.error || '添加到歌单失败')
-    }
-  } catch (error: any) {
-    console.error('批量添加到歌单失败:', error)
-    MessagePlugin.error('批量添加到歌单失败: ' + (error.message || '未知错误'))
-  }
-}
+const handleAddBatchToSongList = (batchSongs: MusicItem[], playlist: SongList) =>
+  changePlaylistTracks('playlist.addTracks', playlist, batchSongs, !!playlist.meta?.isCloudOnly)
 
 const handleAddToPlaylist = (song: MusicItem) => {
   console.log('添加到播放列表:', song.name)
@@ -889,83 +913,27 @@ const handleAddToPlaylist = (song: MusicItem) => {
 }
 
 // 从本地歌单移出歌曲
-const handleRemoveFromLocalPlaylist = async (song: MusicItem) => {
-  if (isCloudUserPlaylist.value) {
-    try {
-      const cloudId = playlistInfo.value.meta?.cloudId || playlistInfo.value.id
-      if (!cloudId) throw new Error('缺少云歌单ID')
-
-      await cloudSongListAPI.removeSongsFromList(cloudId, [String(song.songmid)])
-
-      // 更新前端数据
-      const index = songs.value.findIndex((s) => s.songmid === song.songmid)
-      if (index !== -1) {
-        songs.value.splice(index, 1)
-        playlistInfo.value.total = Math.max(0, (playlistInfo.value.total || 0) - 1)
-      }
-
-      MessagePlugin.success(`已将"${song.name}"从云歌单中移出`)
-    } catch (error: any) {
-      console.error('云歌单移出歌曲失败:', error)
-      MessagePlugin.error('云歌单移出歌曲失败: ' + (error.message || '未知错误'))
-    }
-    return
-  }
-
-  try {
-    const result = await window.api.songList.removeSongs(playlistInfo.value.id, [song.songmid])
-
-    if (result.success) {
-      // 从当前歌曲列表中移除
-      const index = songs.value.findIndex((s) => s.songmid === song.songmid)
-      if (index !== -1) {
-        songs.value.splice(index, 1)
-        // 更新歌单信息中的歌曲总数
-        playlistInfo.value.total = songs.value.length
-      }
-
-      // Cloud Sync
-      console.log('Checking Cloud Sync for Delete:', playlistInfo.value.meta)
-      if (playlistInfo.value.meta?.cloudId && playlistInfo.value.meta?.isSynced) {
-        console.log('Syncing delete to cloud:', playlistInfo.value.meta.cloudId)
-        cloudSongListAPI
-          .removeSongsFromList(playlistInfo.value.meta.cloudId, [String(song.songmid)])
-          .then(async (res) => {
-            if (res && res.updatedAt) {
-              const newMeta = await syncLocalMetaWithCloudUpdate(
-                playlistInfo.value.id,
-                playlistInfo.value.meta,
-                res.updatedAt
-              )
-              playlistInfo.value.meta = {
-                ...playlistInfo.value.meta,
-                ...newMeta,
-                localUpdatedAt: res.updatedAt
-              }
-            }
-          })
-          .catch((e) => {
-            console.error('Cloud sync delete failed', e)
-            MessagePlugin.error('云端同步删除失败: ' + (e.message || '未知错误'))
-          })
-      }
-
-      MessagePlugin.success(`已将"${song.name}"从歌单中移出`)
-    } else {
-      MessagePlugin.error(result.error || '移出歌曲失败')
-    }
-  } catch (error) {
-    console.error('移出歌曲失败:', error)
-    MessagePlugin.error('移出歌曲失败')
-  }
+const removePlaylistSelection = (selected:MusicItem[], batch:boolean) => {
+  const current = playlistInfo.value
+  const page = route.fullPath
+  const cloudOnly = isCloudUserPlaylist.value
+  if (!isLocalPlaylist.value && !cloudOnly) return
+  return changePlaylistTracks('playlist.removeTracks', {id:current.id, name:current.title, meta:current.meta}, selected, cloudOnly, (keys, count) => {
+    if (route.fullPath !== page || playlistInfo.value !== current) return
+    const remaining = songs.value.filter(song => !keys.has(songKey(song)))
+    current.total = Math.max(0, current.total - (count ?? songs.value.length - remaining.length))
+    songs.value = remaining
+    if (batch && selected.every(song => keys.has(songKey(song)))) multiSelect.value = false
+  })
 }
+const handleRemoveFromLocalPlaylist = (song:MusicItem) => removePlaylistSelection([song], false)
 
 // 移动歌曲到指定位置（以用户当前可见列表为准）
 const handleMoveToPosition = (song: MusicItem) => {
   if (!isLocalPlaylist.value) return
   const visible: MusicItem[] = songListRef.value?.sortedSongs ?? displaySongs.value
   const total = visible.length
-  const fromVis = visible.findIndex((s) => String(s.songmid) === String(song.songmid))
+  const fromVis = visible.findIndex((s) => songKey(s) === songKey(song))
   if (fromVis < 0) {
     MessagePlugin.warning('无法定位到当前歌曲')
     return
@@ -1012,8 +980,8 @@ const handleMoveToPosition = (song: MusicItem) => {
       if (isDefaultOrder) {
         // 可见列表 = 自然顺序的过滤子集 → 用锚点的自然索引做 moveSong（O(|Δ|)）
         const anchor = visible[toVis]
-        const naturalTo = songs.value.findIndex((s) => String(s.songmid) === String(anchor.songmid))
-        const fromNat = songs.value.findIndex((s) => String(s.songmid) === String(song.songmid))
+        const naturalTo = songs.value.findIndex((s) => songKey(s) === songKey(anchor))
+        const fromNat = songs.value.findIndex((s) => songKey(s) === songKey(song))
         if (naturalTo < 0 || fromNat < 0) {
           MessagePlugin.error('定位失败')
           return
@@ -1024,7 +992,7 @@ const handleMoveToPosition = (song: MusicItem) => {
         const prev = songs.value
         songs.value = next
         try {
-          const res = await songListAPI.moveSong(playlistInfo.value.id, song.songmid, naturalTo)
+          const res = await songListAPI.moveSong(playlistInfo.value.id, songKey(song), naturalTo)
           if (!res.success) {
             songs.value = prev
             MessagePlugin.error(res.error || '排序失败')
@@ -1040,8 +1008,8 @@ const handleMoveToPosition = (song: MusicItem) => {
         const newVisible = visible.slice()
         const [moved] = newVisible.splice(fromVis, 1)
         newVisible.splice(toVis, 0, moved)
-        const visibleIds = new Set(newVisible.map((s) => String(s.songmid)))
-        const nonVisible = songs.value.filter((s) => !visibleIds.has(String(s.songmid)))
+        const visibleIds = new Set(newVisible.map(songKey))
+        const nonVisible = songs.value.filter((s) => !visibleIds.has(songKey(s)))
         const finalOrder = [...newVisible, ...nonVisible]
 
         const prev = songs.value
@@ -1049,10 +1017,7 @@ const handleMoveToPosition = (song: MusicItem) => {
         // 重置客户端排序，让用户直接看到移动生效后的新自然顺序
         songListRef.value?.resetSort?.()
         try {
-          const res = await songListAPI.reorderSongs(
-            playlistInfo.value.id,
-            finalOrder.map((s) => s.songmid)
-          )
+          const res = await songListAPI.reorderSongs(playlistInfo.value.id, finalOrder.map(songKey))
           if (!res.success) {
             songs.value = prev
             MessagePlugin.error(res.error || '排序失败')
@@ -1068,86 +1033,7 @@ const handleMoveToPosition = (song: MusicItem) => {
     onClose: () => dialog.destroy()
   })
 }
-const handleRemoveBatchSelected = async (batchSongs: any[]) => {
-  if (!batchSongs || batchSongs.length === 0) {
-    MessagePlugin.warning('未选择歌曲')
-    return
-  }
-
-  if (!isLocalPlaylist.value && !isCloudUserPlaylist.value) {
-    MessagePlugin.warning('仅本地歌单和云歌单支持批量移除')
-    return
-  }
-  async function removeCloudSongs() {
-    const cloudId = playlistInfo.value.meta?.cloudId || playlistInfo.value.id
-    if (!cloudId) throw new Error('缺少云歌单ID')
-
-    const mids = batchSongs.map((s: any) => String(s.songmid))
-    await cloudSongListAPI.removeSongsFromList(cloudId, mids)
-
-    const set = new Set(mids)
-    songs.value = songs.value.filter((s) => !set.has(String(s.songmid)))
-    playlistInfo.value.total = Math.max(0, (playlistInfo.value.total || 0) - mids.length)
-
-    MessagePlugin.success(`已从云歌单移除 ${mids.length} 首歌曲`)
-    // 退出批量选择模式
-    multiSelect.value = false
-  }
-  if (isCloudUserPlaylist.value) {
-    try {
-      await removeCloudSongs()
-    } catch (error: any) {
-      console.error('批量移除云歌单歌曲失败:', error)
-      MessagePlugin.error('批量移除失败: ' + (error.message || '未知错误'))
-    }
-    return
-  }
-
-  try {
-    const mids = batchSongs.map((s: any) => s.songmid)
-    if (route.query.type === 'cloud_user') {
-      await cloudSongListAPI.removeSongsFromList(playlistInfo.value.id, mids.map(String))
-      const set = new Set(mids.map(String))
-      songs.value = songs.value.filter((s) => !set.has(String(s.songmid)))
-      playlistInfo.value.total = songs.value.length
-      MessagePlugin.success(`已移除 ${mids.length} 首歌曲`)
-    } else {
-      const result = await window.api.songList.removeSongs(playlistInfo.value.id, mids)
-      if (result.success) {
-        const set = new Set(mids)
-        songs.value = songs.value.filter((s) => !set.has(s.songmid))
-        playlistInfo.value.total = songs.value.length
-
-        if (playlistInfo.value.meta?.cloudId && playlistInfo.value.meta?.isSynced) {
-          try {
-            const res = await cloudSongListAPI.removeSongsFromList(
-              playlistInfo.value.meta.cloudId,
-              mids.map(String)
-            )
-            if (res && res.updatedAt) {
-              const newMeta = await syncLocalMetaWithCloudUpdate(
-                playlistInfo.value.id,
-                playlistInfo.value.meta,
-                res.updatedAt
-              )
-              playlistInfo.value.meta = { ...playlistInfo.value.meta, ...newMeta }
-            }
-          } catch (e: any) {
-            console.error('Cloud sync delete failed', e)
-            MessagePlugin.error('云端同步删除失败: ' + (e.message || '未知错误'))
-          }
-        }
-
-        MessagePlugin.success(`已移除 ${mids.length} 首歌曲`)
-      } else {
-        MessagePlugin.error(result.error || '批量移除失败')
-      }
-    }
-  } catch (error) {
-    console.error('批量移除失败:', error)
-    MessagePlugin.error('批量移除失败')
-  }
-}
+const handleRemoveBatchSelected = (batchSongs:MusicItem[]) => removePlaylistSelection(batchSongs, true)
 
 // 多选模式（外部控制）
 const multiSelect = ref(false)
@@ -1222,7 +1108,7 @@ const handleFileSelect = async (event: Event) => {
 
       try {
         // 调用API更新歌单封面
-        const result = await window.api.songList.updateCover(playlistInfo.value.id, base64Data)
+        const result = await desktopBridge.api.songList.updateCover(playlistInfo.value.id, base64Data)
 
         if (result.success) {
           // 更新本地显示的封面
@@ -1308,7 +1194,8 @@ const playAll = (shouldShuffle = false) => {
     let loadingMsg: Promise<any> | null = null
     if (!isLocalPlaylist.value && hasMore.value) {
       loadingMsg = MessagePlugin.loading('正在加载全部歌曲...', 0)
-      while (hasMore.value) {
+      let pageGuard = 0
+      while (hasMore.value && pageGuard++ < MAX_PREFETCH_PAGES) {
         if (route.query.type === 'cloud_user') {
           await fetchCloudUserPlaylist(false)
         } else if (route.query.type === 'playlist_share') {
@@ -1387,7 +1274,7 @@ const handleSyncPlaylist = async () => {
     try {
       const method = isLeaderboard ? 'getLeaderboardDetail' : 'getPlaylistDetail'
       const requestId = isLeaderboard ? playlistId.replace(/^.*__/, '') : playlistId
-      detailResult = (await window.api.music.requestSdk(method, {
+      detailResult = (await desktopBridge.api.music.requestSdk(method, {
         source,
         id: requestId,
         page: page
@@ -1421,7 +1308,9 @@ const handleSyncPlaylist = async () => {
     return
   }
 
-  while (true) {
+  // 页数安全阀:音源若一直返回重复且非空的页,上面两个 break 都不会命中。
+  let pageGuard = 0
+  while (pageGuard++ < MAX_PREFETCH_PAGES) {
     if (detailResult.total < new_songs.length) break
     page++
     const { list: songsList } = await getListDetail(page)
@@ -1532,7 +1421,8 @@ const handleSaveToLocal = async () => {
       const loadingMsg = MessagePlugin.loading('正在保存到本地...', 0)
       try {
         if (hasMore.value) {
-          while (hasMore.value) {
+          let pageGuard = 0
+          while (hasMore.value && pageGuard++ < MAX_PREFETCH_PAGES) {
             if (isPlaylistShare.value) {
               await fetchPlaylistShareSongs(false)
             } else {
@@ -1594,7 +1484,7 @@ const setPicForPlaylist = async (songs: any[], source: string) => {
   // 批量请求封面
   const picPromises = songsNeedPic.map(async (song, index) => {
     try {
-      const url = await window.api.music.requestSdk('getPic', {
+      const url = await desktopBridge.api.music.requestSdk('getPic', {
         source,
         songInfo: toRaw(song)
       })
@@ -1730,12 +1620,8 @@ const handleSyncFromCloud = async () => {
     )
     const localSongs = cloudSongs.map(mapCloudSongToLocal)
 
-    // Replace local songs
-    const currentMids = songs.value.map((s) => s.songmid)
-    if (currentMids.length > 0) {
-      await window.api.songList.removeSongs(playlistInfo.value.id, currentMids)
-    }
-    await window.api.songList.addSongs(playlistInfo.value.id, localSongs)
+    const replacement = await desktopBridge.api.songList.replaceSongs(playlistInfo.value.id, localSongs)
+    if (!replacement.success) throw new Error(replacement.error || '替换歌单失败')
 
     // Update view
     songs.value = localSongs
@@ -1875,6 +1761,7 @@ const filteredMoreActions = computed(() =>
           </n-collapse-transition>
           <!-- 播放控制按钮 -->
           <div class="playlist-actions">
+            <PluginSlot name="playlist.header.actions" />
             <t-button
               theme="primary"
               size="medium"
@@ -1948,7 +1835,16 @@ const filteredMoreActions = computed(() =>
       </div>
 
       <div v-else class="song-list-wrapper">
+        <AccountCollections v-if="isLocalPlaylist && favoritesCollectionId===route.params.id" capability="likes" />
+        <PlaylistLoadError
+          v-if="networkLoadError"
+          :message="networkLoadError"
+          :has-songs="songs.length > 0"
+          :loading="loadingMore"
+          @retry="retryNetworkPlaylist"
+        />
         <SongVirtualList
+          v-if="!networkLoadError || songs.length"
           ref="songListRef"
           :songs="displaySongs"
           :current-song="currentSong"
@@ -1960,6 +1856,7 @@ const filteredMoreActions = computed(() =>
           :enable-sort="isLocalPlaylist"
           :playlist-id="playlistInfo.id"
           :multi-select="multiSelect"
+          @enter-multi-select="multiSelect = true"
           @play="handlePlay"
           @pause="handlePause"
           @download="handleDownload"

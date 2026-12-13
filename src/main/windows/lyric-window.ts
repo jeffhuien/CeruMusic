@@ -1,9 +1,12 @@
 import { BrowserWindow, screen } from 'electron'
 import { createWindow } from './index'
+import { visibleLyricBounds } from './lyricBounds'
 import { configManager } from '../services/ConfigManager'
 import { join } from 'path'
 import { lyricConfig } from '@common/types/config'
 import { is } from '@electron-toolkit/utils'
+import { bindDesktopLyricUI } from '../services/plugin/uiBridge'
+import { DesktopLyricSessions } from '../services/plugin/desktopLyricSessions'
 
 const lyricStore = {
   get: () =>
@@ -73,20 +76,24 @@ class LyricWindow {
    * @returns BrowserWindow | null
    */
   create(): BrowserWindow | null {
-    const { width, height, x, y } = lyricStore.get()
+    const stored = lyricStore.get()
+    const bounds = this.visibleBounds({
+      x: stored.x ?? NaN,
+      y: stored.y ?? NaN,
+      width: stored.width ?? 800,
+      height: stored.height ?? 180
+    })
+    if (Object.entries(bounds).some(([key, value]) => stored[key as keyof typeof bounds] !== value)) {
+      lyricStore.set(bounds)
+    }
     this.win = createWindow({
-      width: width || 800,
-      height: height || 180,
+      ...bounds,
       minWidth: 440,
       minHeight: 120,
       maxWidth: 1600,
       maxHeight: 300,
       show: false,
-      // 没有指定位置时居中显示
-      center: !(x && y),
-      // 窗口位置
-      x,
-      y,
+      center: false,
       transparent: true,
       hasShadow: false,
       backgroundColor: 'rgba(0, 0, 0, 0)',
@@ -103,22 +110,38 @@ class LyricWindow {
       fullscreenable: false
     })
     if (!this.win) return null
+    bindDesktopLyricUI(this.win, new DesktopLyricSessions(async session => {
+      const { default: plugins } = await import('../services/plugin')
+      await plugins.getPluginById(session.pluginId)?.closeDrawer(session.surfaceId, session.sessionId)
+    }))
     // 禁用背景节流，防止后台时歌词更新延迟
     this.win.webContents.setBackgroundThrottling(false)
     // 加载地址（开发环境用项目根目录，生产用打包后的相对路径）
     if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
       this.win.loadURL(`${process.env['ELECTRON_RENDERER_URL']}/#/desktop-lyric`)
     } else {
-      this.win.loadFile(join(__dirname, '../renderer/index.html'), { hash: 'desktop-lyric' })
+      this.win.loadFile(join(__dirname, '../renderer/index.html'), { hash: '/desktop-lyric' })
     }
     // 窗口事件
     this.event()
     return this.win
   }
-  /**
-   * 获取窗口
-   * @returns BrowserWindow | null
-   */
+
+  private visibleBounds(bounds: Electron.Rectangle) {
+    return visibleLyricBounds(bounds, screen.getAllDisplays().map(display => display.workArea), screen.getPrimaryDisplay().workArea)
+  }
+
+  show(): void {
+    if (!this.win || this.win.isDestroyed()) return
+    const current = this.win.getBounds()
+    const bounds = this.visibleBounds(current)
+    if (bounds.x !== current.x || bounds.y !== current.y) {
+      this.win.setBounds(bounds)
+      lyricStore.set(bounds)
+    }
+    this.win.show()
+  }
+
   getWin(): BrowserWindow | null {
     return this.win
   }

@@ -26,9 +26,19 @@ ul {
 html {
   font-size: min(max(1.4vw, 15px), 18px);
 }
+
+html,
+body,
 #app {
   height: 100%;
   width: 100%;
+  min-height: 100%;
+  min-width: 100%;
+  overflow: hidden;
+}
+
+#app {
+  position: relative;
 }
 
 .icon {
@@ -56,8 +66,6 @@ body {
     'Helvetica Neue',
     sans-serif;
   text-rendering: optimizeLegibility;
-  height: 100vh;
-  overflow: hidden;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -88,4 +96,20 @@ body {
 }
 .t-dialog__mask {
   backdrop-filter: blur(5px);
+}
+
+/* Electron: 弹窗/抽屉/浮层及其遮罩幕布必须声明 no-drag，避免继承或透传到底层标题栏的 drag 区域导致整窗只能拖动无法点击 */
+.t-dialog__ctx:not(.t-dialog__ctx--modeless),
+.t-dialog,
+.t-drawer--open:not(.t-drawer--without-mask),
+.t-drawer--open .t-drawer__content-wrapper,
+.t-popup,
+.t-guide__overlay,
+.t-guide__wrapper,
+.n-modal-mask,
+.n-modal-body-wrapper,
+.n-dropdown-menu,
+dialog[open],
+dialog[open]::backdrop {
+  -webkit-app-region: no-drag;
 }

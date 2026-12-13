@@ -4,12 +4,13 @@
   - This software is the confidential and proprietary information of 时迁酱.
   - Unauthorized copying of this file, via any medium is strictly prohibited.
   -
-  - @author 时迁酱，无聊的霜霜，Star
+  - @author 时迁酱，无聊的霜霜
   - @since 2025-9-19
   - @version 1.0
   -->
 
 <script setup lang="ts">
+import { desktopBridge } from '@renderer/services/desktopBridge'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { LocalUserDetailStore } from '@renderer/store/LocalUserDetail'
 
@@ -22,7 +23,7 @@ import {
 } from 'naive-ui'
 import { useSettingsStore } from '@renderer/store/Settings'
 import songListAPI from '@renderer/api/songList'
-import { MessagePlugin } from 'tdesign-vue-next'
+import { MessagePlugin } from '@renderer/plugin/notifications'
 import {
   importPlaylistFromPath,
   validateImportedPlaylist
@@ -39,6 +40,7 @@ import { useRouter } from 'vue-router'
 import { useAuthStore } from '@renderer/store'
 import { settingsSyncService } from '@renderer/services/SettingsSyncService'
 import AudioOutputSettings from '@renderer/components/Settings/AudioOutputSettings.vue'
+import AgentCopilotDrawer from '@renderer/components/AI/AgentCopilotDrawer.vue'
 import { useAudioOutputStore } from '@renderer/store/audioOutput'
 import { tryShowListenTogetherInvite } from '@renderer/services/listenTogetherInvite'
 
@@ -310,11 +312,7 @@ const cancelImportPrompt = () => {
 
 const isDesktopLyricContext = () => {
   const r = router.currentRoute.value
-  if (location.hash && location.hash.includes('desktop-lyric')) return true
-  if (location.pathname && location.pathname.includes('desktop-lyric')) return true
-  if (r?.name === 'desktop-lyric') return true
-  if (r?.path && r.path.includes('desktop-lyric')) return true
-  return false
+  return /^#\/?desktop-lyric\/?(?:\?|$)/.test(location.hash) || r?.name === 'desktop-lyric'
 }
 
 onMounted(() => {
@@ -366,7 +364,7 @@ onMounted(() => {
   )
 
   // 监听 Logto 回调
-  window.electron?.ipcRenderer?.on?.('logto-callback', (_: any, url: string) => {
+  desktopBridge.electron?.ipcRenderer?.on?.('logto-callback', (_: any, url: string) => {
     authStore.handleCallback(url)
   })
 
@@ -378,25 +376,26 @@ onMounted(() => {
     console.log('forward', name, val)
     window.dispatchEvent(new CustomEvent('global-music-control', { detail: { name, val } }))
   }
-  window.electron?.ipcRenderer?.on?.('play', () => forward('play'))
-  window.electron?.ipcRenderer?.on?.('pause', () => forward('pause'))
-  window.electron?.ipcRenderer?.on?.('toggle', () => forward('toggle'))
-  window.electron?.ipcRenderer?.on?.('playPrev', () => forward('playPrev'))
-  window.electron?.ipcRenderer?.on?.('playNext', () => forward('playNext'))
-  window.electron?.ipcRenderer?.on?.('volumeDelta', (_: any, val: number) =>
+  desktopBridge.electron?.ipcRenderer?.on?.('play', () => forward('play'))
+  desktopBridge.electron?.ipcRenderer?.on?.('pause', () => forward('pause'))
+  desktopBridge.electron?.ipcRenderer?.on?.('toggle', () => forward('toggle'))
+  desktopBridge.electron?.ipcRenderer?.on?.('playPrev', () => forward('playPrev'))
+  desktopBridge.electron?.ipcRenderer?.on?.('playNext', () => forward('playNext'))
+  desktopBridge.electron?.ipcRenderer?.on?.('toggleLike', () => forward('toggleLike'))
+  desktopBridge.electron?.ipcRenderer?.on?.('volumeDelta', (_: any, val: number) =>
     forward('volumeDelta', val)
   )
-  window.electron?.ipcRenderer?.on?.('seekDelta', (_: any, val: number) =>
+  desktopBridge.electron?.ipcRenderer?.on?.('seekDelta', (_: any, val: number) =>
     forward('seekDelta', val)
   )
-  window.electron?.ipcRenderer?.on?.('setPlayMode', (_: any, val: string) =>
+  desktopBridge.electron?.ipcRenderer?.on?.('setPlayMode', (_: any, val: string) =>
     forward('setPlayMode', val)
   )
 
   // Audio Output Selector Shortcut
   // Remove existing listeners to prevent duplicates/HMR issues
-  window.electron?.ipcRenderer?.removeAllListeners?.('hotkeys:toggle-audio-output-selector')
-  window.electron?.ipcRenderer?.on?.('hotkeys:toggle-audio-output-selector', () => {
+  desktopBridge.electron?.ipcRenderer?.removeAllListeners?.('hotkeys:toggle-audio-output-selector')
+  desktopBridge.electron?.ipcRenderer?.on?.('hotkeys:toggle-audio-output-selector', () => {
     // If device B is set and different from A, we prioritize toggling directly
     // This allows "Quick Comparison" as requested.
     if (
@@ -412,7 +411,7 @@ onMounted(() => {
   })
 
   // 全局监听打开歌单文件
-  window.electron?.ipcRenderer?.on?.('open-playlist-file', (_: any, filePath: string) => {
+  desktopBridge.electron?.ipcRenderer?.on?.('open-playlist-file', (_: any, filePath: string) => {
     const fileName = filePath.replace(/^.*[\\/]/, '')
     if (processedPaths.has(filePath)) return
     processedPaths.add(filePath)
@@ -424,7 +423,7 @@ onMounted(() => {
     confirmImportPromptPath(filePath, fileName, silent)
   })
   // 首次挂载时主动拉取待处理文件队列，防止事件在挂载前发送导致丢失
-  window.electron?.ipcRenderer
+  desktopBridge.electron?.ipcRenderer
     ?.invoke?.('get-pending-open-playlist-files')
     .then((paths: string[]) => {
       paths?.forEach((p) => {
@@ -452,29 +451,11 @@ onMounted(() => {
       }
       authStore.init()
 
-      /* 一起听邀请:启动后(authStore.init() 已触发)再检查冷启动累积的 deeplink code
-       * + 剪贴板里可能有的 #CODE#。具体是否真的弹由 maybeTriggerLtInvite 内的 welcome
-       * 守卫决定 —— 用户没过完欢迎页前先攒着,等 isWelcomeRoute 变 false 时再发。 */
-      window.electron?.ipcRenderer
-        ?.invoke?.('get-pending-lt-codes')
-        .then((codes: string[]) => {
-          if (codes?.length) console.log('[lt] 取回冷启动 pending codes:', codes)
-          for (const code of codes || []) queueLtDeeplinkCode(code)
-        })
-        .catch((e: any) => console.warn('[lt] getPendingCodes failed', e))
       requestLtClipboardCheck()
     }, 500)
   })
   // 教程初始化监听
   window.addEventListener('guide:init', handleGuideInit as any)
-
-  /* 监听主进程 cerumusic://lt/<code> 推过来的 code(运行时 deeplink) ——
-   * 用 electron.ipcRenderer 直连,而不是 window.api.listenTogether.onShareOpen,
-   * 避免 preload bundle 未重编时拿不到包装层。 */
-  window.electron?.ipcRenderer?.on?.('lt-share-open', (_: any, payload: { code: string }) => {
-    console.log('[lt] 收到 deeplink IPC:', payload)
-    if (payload?.code) queueLtDeeplinkCode(payload.code)
-  })
 
   /* 窗口重新聚焦时检查剪贴板 —— 覆盖"用户在外面复制完文案再切回客户端"的场景。
    * 用 'focus' 而不是 'visibilitychange' 因为后者在 macOS 下表现不一致。 */
@@ -496,56 +477,17 @@ const confirmImportPromptPath = (path: string, fileName: string, silent: boolean
   }
 }
 
-/* ==========================================================================
- * 一起听邀请触发 —— 用户没过完欢迎页之前先攒着,过完才弹
- *
- * 触发点(deeplink IPC / 启动剪贴板 / 窗口聚焦 / find onActivated)都走
- * `queueLtDeeplinkCode` / `requestLtClipboardCheck`,内部检查 isWelcomeRoute
- * 决定立即调还是排队。watch isWelcomeRoute / appInteractiveReady 在条件
- * 满足时一次性 drain 排队的所有请求。
- * ========================================================================== */
-const pendingLtDeeplinkCodes: string[] = []
-let pendingLtClipboardCheck = false
+// Clipboard invites join the application entry FIFO; App owns the home-page readiness gate.
 let ltFocusThrottle = 0
-
-const ltInviteReady = computed(() => appInteractiveReady.value && !isWelcomeRoute.value)
-
-function queueLtDeeplinkCode(code: string): void {
-  if (ltInviteReady.value) {
-    void tryShowListenTogetherInvite('deeplink', code)
-  } else {
-    if (!pendingLtDeeplinkCodes.includes(code)) pendingLtDeeplinkCodes.push(code)
-  }
-}
-
 function requestLtClipboardCheck(): void {
-  if (ltInviteReady.value) {
-    void tryShowListenTogetherInvite('clipboard')
-  } else {
-    pendingLtClipboardCheck = true
-  }
+  void tryShowListenTogetherInvite('clipboard')
 }
-
-/* 一起听:聚焦回客户端时再扫一次剪贴板 —— 节流防止 mac 频繁触发 focus */
 function onWindowFocusForLt(): void {
   const now = Date.now()
   if (now - ltFocusThrottle < 1500) return
   ltFocusThrottle = now
   requestLtClipboardCheck()
 }
-
-watch(ltInviteReady, (ready) => {
-  if (!ready) return
-  // 排队的 deeplink 全部消化
-  while (pendingLtDeeplinkCodes.length) {
-    const code = pendingLtDeeplinkCodes.shift()!
-    void tryShowListenTogetherInvite('deeplink', code)
-  }
-  if (pendingLtClipboardCheck) {
-    pendingLtClipboardCheck = false
-    void tryShowListenTogetherInvite('clipboard')
-  }
-})
 
 // 基于现有主题文件的配置
 const themes = [
@@ -698,7 +640,7 @@ onUnmounted(() => {
     <NMessageProvider>
       <NDialogProvider>
         <NGlobalStyle />
-        <div class="page">
+        <div class="page app-provider">
           <slot></slot>
           <t-dialog v-model:visible="importPromptVisible" header="是否导入此歌单" :footer="false">
             <div>
@@ -750,7 +692,7 @@ onUnmounted(() => {
             <AudioOutputSettings :embedded="true" />
           </t-dialog>
           <GlobalAudio />
-          <FloatBall />
+          <AgentCopilotDrawer v-if="!isWelcomeRoute" />
           <PluginNoticeDialog />
           <UpdateProgress />
           <t-guide v-model="guideCurrent" :steps="guideSteps" @change="onGuideChange" />
@@ -760,8 +702,17 @@ onUnmounted(() => {
   </NConfigProvider>
 </template>
 <style>
+.app-provider {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background-color: var(--td-bg-color-page, #eee);
+}
+
 .pagesApp {
-  width: 100vw;
   position: fixed;
+  inset: 0;
+  width: auto;
+  height: auto;
 }
 </style>

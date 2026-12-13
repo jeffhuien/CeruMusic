@@ -1,6 +1,6 @@
-import { NotifyPlugin, DialogPlugin } from 'tdesign-vue-next'
-
-import { reactive, h } from 'vue'
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { NotifyPlugin } from '@renderer/plugin/notifications'
+import { reactive } from 'vue'
 
 export interface DownloadProgress {
   percent: number
@@ -17,6 +17,18 @@ export interface UpdateInfo {
   mode?: 'differential' | 'full'
 }
 
+export interface ProbedMirrorNode {
+  url: string
+  ms: number | null
+}
+
+export type AppUpdateDialogScene =
+  | 'available'
+  | 'configure'
+  | 'resume'
+  | 'ready-file'
+  | 'downloaded'
+
 // 响应式的下载状态
 export const downloadState = reactive({
   isDownloading: false,
@@ -28,12 +40,119 @@ export const downloadState = reactive({
   updateInfo: null as UpdateInfo | null
 })
 
+// Apple × shadcn-vue 一体化软件更新与节点测速弹窗状态
+export const appUpdateDialogState = reactive({
+  visible: false,
+  scene: 'available' as AppUpdateDialogScene,
+  updateInfo: null as UpdateInfo | null,
+  pausedTaskId: '' as string,
+  probingMirrors: false,
+  mirrors: [] as ProbedMirrorNode[],
+  selectedMirrorIndex: 0,
+  fastestMirrorIndex: -1,
+  selectedMode: 'differential' as 'differential' | 'full'
+})
+
+let probeSeq = 0
+
+function pickFastestMirrorIndex(list: ProbedMirrorNode[]): number {
+  let bestIdx = -1
+  let bestMs = Number.POSITIVE_INFINITY
+  list.forEach((item, idx) => {
+    if (item.ms != null && item.ms >= 0 && item.ms < bestMs) {
+      bestMs = item.ms
+      bestIdx = idx
+    }
+  })
+  return bestIdx
+}
+
+export function closeAppUpdateDialog(): void {
+  probeSeq++
+  appUpdateDialogState.visible = false
+  appUpdateDialogState.probingMirrors = false
+}
+
+export function returnToUpdateOverview(): void {
+  appUpdateDialogState.scene = 'available'
+}
+
+export async function reprobeUpdateMirrors(): Promise<void> {
+  const seq = ++probeSeq
+  appUpdateDialogState.probingMirrors = true
+  try {
+    let ranked = (await desktopBridge.api.autoUpdater.probeMirrors()) || []
+    if (seq !== probeSeq) return
+    if (!ranked.length) ranked = [{ url: '', ms: null }]
+    appUpdateDialogState.mirrors = ranked
+    const fastestIdx = pickFastestMirrorIndex(ranked)
+    appUpdateDialogState.fastestMirrorIndex = fastestIdx
+    appUpdateDialogState.selectedMirrorIndex = fastestIdx >= 0 ? fastestIdx : 0
+  } catch (e) {
+    if (seq !== probeSeq) return
+    console.warn('镜像测速失败:', e)
+    if (!appUpdateDialogState.mirrors.length) {
+      appUpdateDialogState.mirrors = [{ url: '', ms: null }]
+      appUpdateDialogState.fastestMirrorIndex = -1
+      appUpdateDialogState.selectedMirrorIndex = 0
+    }
+  } finally {
+    if (seq === probeSeq) {
+      appUpdateDialogState.probingMirrors = false
+    }
+  }
+}
+
+export function enterUpdateConfigureStep(): void {
+  const info = appUpdateDialogState.updateInfo
+  appUpdateDialogState.selectedMode = info?.supportsDifferential ? 'differential' : 'full'
+  appUpdateDialogState.scene = 'configure'
+  appUpdateDialogState.mirrors = []
+  void reprobeUpdateMirrors()
+}
+
+export function confirmAppUpdateAction(): void {
+  const scene = appUpdateDialogState.scene
+  if (scene === 'resume') {
+    const taskId = appUpdateDialogState.pausedTaskId
+    closeAppUpdateDialog()
+    if (taskId) {
+      try {
+        desktopBridge.api.download.resumeTask(taskId)
+        NotifyPlugin.info({
+          title: '已继续下载',
+          content: '可在“下载管理”查看进度',
+          duration: 2200
+        })
+      } catch (e) {
+        console.warn('恢复更新下载任务失败:', e)
+      }
+    }
+    return
+  }
+
+  if (scene === 'ready-file' || scene === 'downloaded') {
+    closeAppUpdateDialog()
+    void autoUpdateService.quitAndInstall()
+    return
+  }
+
+  if (scene === 'configure') {
+    const chosen = appUpdateDialogState.mirrors[appUpdateDialogState.selectedMirrorIndex]
+    const mirror = chosen?.url || ''
+    const mode = appUpdateDialogState.updateInfo?.supportsDifferential
+      ? appUpdateDialogState.selectedMode
+      : 'full'
+    closeAppUpdateDialog()
+    void autoUpdateService.downloadUpdate(mode, mirror)
+  }
+}
+
 export class AutoUpdateService {
   private static instance: AutoUpdateService
   private isListening = false
 
   constructor() {
-    // 构造函数中自动开始监听
     this.startListening()
   }
 
@@ -44,62 +163,54 @@ export class AutoUpdateService {
     return AutoUpdateService.instance
   }
 
-  // 开始监听更新消息
   startListening() {
     if (this.isListening) return
-
     this.isListening = true
 
-    // 监听各种更新事件
-    window.api.autoUpdater.onCheckingForUpdate(() => {
+    desktopBridge.api.autoUpdater.onCheckingForUpdate(() => {
       this.showCheckingNotification()
     })
 
-    window.api.autoUpdater.onUpdateAvailable((_, updateInfo: UpdateInfo) => {
-      this.showUpdateAvailableDialog(updateInfo)
+    desktopBridge.api.autoUpdater.onUpdateAvailable((_, updateInfo: UpdateInfo) => {
+      void this.showUpdateAvailableDialog(updateInfo)
     })
 
-    window.api.autoUpdater.onUpdateNotAvailable(() => {
+    desktopBridge.api.autoUpdater.onUpdateNotAvailable(() => {
       this.showNoUpdateNotification()
     })
 
-    window.api.autoUpdater.onDownloadStarted((updateInfo: UpdateInfo) => {
+    desktopBridge.api.autoUpdater.onDownloadStarted((updateInfo: UpdateInfo) => {
       this.handleDownloadStarted(updateInfo)
     })
 
-    window.api.autoUpdater.onDownloadProgress((progress: DownloadProgress) => {
-      console.log(progress)
-
+    desktopBridge.api.autoUpdater.onDownloadProgress((progress: DownloadProgress) => {
       this.showDownloadProgressNotification(progress)
     })
 
-    window.api.autoUpdater.onUpdateDownloaded(() => {
+    desktopBridge.api.autoUpdater.onUpdateDownloaded(() => {
       this.showUpdateDownloadedDialog()
     })
 
-    window.api.autoUpdater.onError(
+    desktopBridge.api.autoUpdater.onError(
       (error: string | { code?: string; message: string; raw?: string }) => {
         this.showUpdateErrorNotification(error)
       }
     )
 
-    window.api.autoUpdater.onDifferentialFallback((info: { reason: string }) => {
+    desktopBridge.api.autoUpdater.onDifferentialFallback((info: { reason: string }) => {
       this.showDifferentialFallbackNotification(info?.reason)
     })
   }
 
-  // 停止监听更新消息
   stopListening() {
     if (!this.isListening) return
-
     this.isListening = false
-    window.api.autoUpdater.removeAllListeners()
+    desktopBridge.api.autoUpdater.removeAllListeners()
   }
 
-  // 检查更新
   async checkForUpdates() {
     try {
-      await window.api.autoUpdater.checkForUpdates()
+      await desktopBridge.api.autoUpdater.checkForUpdates()
     } catch (error) {
       console.error('检查更新失败:', error)
       NotifyPlugin.error({
@@ -110,10 +221,9 @@ export class AutoUpdateService {
     }
   }
 
-  // 下载更新
-  async downloadUpdate(mode?: 'differential' | 'full') {
+  async downloadUpdate(mode?: 'differential' | 'full', mirror = '') {
     try {
-      await window.api.autoUpdater.downloadUpdate(mode)
+      await desktopBridge.api.autoUpdater.downloadUpdate(mode, mirror)
     } catch (error) {
       console.error('下载更新失败:', error)
       NotifyPlugin.error({
@@ -124,10 +234,9 @@ export class AutoUpdateService {
     }
   }
 
-  // 安装更新
   async quitAndInstall() {
     try {
-      await window.api.autoUpdater.quitAndInstall()
+      await desktopBridge.api.autoUpdater.quitAndInstall()
     } catch (error) {
       console.error('安装更新失败:', error)
       NotifyPlugin.error({
@@ -138,30 +247,21 @@ export class AutoUpdateService {
     }
   }
 
-  // 显示检查更新通知
   private showCheckingNotification() {
     return
-    // NotifyPlugin.info({
-    //   title: '检查更新',
-    //   content: '正在检查是否有新版本...',
-    //   duration: 2000,
-    //   offset: [0, '4.25rem']
-    // })
   }
 
-  // 显示有更新可用对话框
   private async showUpdateAvailableDialog(updateInfo: UpdateInfo) {
-    // 保存更新信息到状态中
     downloadState.updateInfo = updateInfo
-    const releaseDate = new Date(updateInfo.pub_date).toLocaleDateString('zh-CN')
+    appUpdateDialogState.updateInfo = updateInfo
+    appUpdateDialogState.pausedTaskId = ''
 
-    // 先检测是否存在未完成的“应用更新”任务
+    // 1. 先检测是否存在未完成的“应用更新”任务
     try {
-      const tasks = await window.api.download.getTasks()
+      const tasks = await desktopBridge.api.download.getTasks()
       const updateTask = (tasks || []).find((t: any) => t?.songInfo?.source === 'update')
 
       if (updateTask) {
-        // 若已在进行中或排队中，则不打扰用户，提示后台下载中
         if (['downloading', 'queued'].includes(updateTask.status)) {
           NotifyPlugin.info({
             title: '正在后台下载更新',
@@ -171,121 +271,44 @@ export class AutoUpdateService {
           return
         }
 
-        // 若是暂停状态，询问是否继续
         if (updateTask.status === 'paused') {
-          const dialog = DialogPlugin.confirm({
-            header: `发现未完成的更新 ${updateInfo.name}`,
-            body: () => {
-              const content = `发布时间: ${releaseDate}\n\n更新说明:\n${updateInfo.notes || '暂无更新说明'}\n\n是否继续在后台下载安装？`
-              return h(
-                'div',
-                { style: 'white-space: pre-line; max-height: 60vh; overflow-y: auto' },
-                content
-              )
-            },
-            confirmBtn: '继续下载',
-            cancelBtn: '稍后再说',
-            onConfirm: () => {
-              try {
-                window.api.download.resumeTask(updateTask.id)
-                NotifyPlugin.info({
-                  title: '已继续下载',
-                  content: '可在“下载管理”查看进度',
-                  duration: 2000
-                })
-              } catch {}
-              dialog.hide()
-            }
-          })
+          appUpdateDialogState.pausedTaskId = String(updateTask.id || '')
+          appUpdateDialogState.scene = 'resume'
+          appUpdateDialogState.visible = true
           return
         }
       }
-    } catch {}
-
-    // 优先检测是否已下载完成，若已下载则提示安装
-    const path = await window.api.autoUpdater.getDownloadedPath(updateInfo)
-    if (path) {
-      DialogPlugin.confirm({
-        header: `新版本 ${updateInfo.name} 已下载`,
-        body: () => {
-          const content = `发布时间: ${releaseDate}\n\n更新说明:\n${updateInfo.notes || '暂无更新说明'}\n\n是否立即安装？`
-          return h(
-            'div',
-            { style: 'white-space: pre-line; max-height: 60vh; overflow-y: auto' },
-            content
-          )
-        },
-        confirmBtn: '立即安装',
-        cancelBtn: '稍后再说',
-        onConfirm: () => {
-          this.quitAndInstall()
-        }
-      })
-      return
+    } catch {
+      /* ignore */
     }
 
-    const dialog = DialogPlugin.confirm({
-      header: `发现新版本 ${updateInfo.name}`,
-      body: () => {
-        const tail = updateInfo.supportsDifferential
-          ? '\n\n是否立即下载此更新？(下一步可选择更新方式)'
-          : '\n\n是否立即下载此更新？'
-        const content = `发布时间: ${releaseDate}\n\n更新说明:\n${updateInfo.notes || '暂无更新说明'}${tail}`
-        return h(
-          'div',
-          { style: 'white-space: pre-line; max-height: 60vh; overflow-y: auto' },
-          content
-        )
-      },
-      confirmBtn: '立即下载',
-      cancelBtn: '稍后提醒',
-      onConfirm: () => {
-        dialog.hide()
-        if (updateInfo.supportsDifferential) {
-          this.askModeAndDownload()
-        } else {
-          this.downloadUpdate('full')
-        }
+    // 2. 检测是否已下载完成，若已下载则提示安装
+    try {
+      const downloadedPath = await desktopBridge.api.autoUpdater.getDownloadedPath(updateInfo)
+      if (downloadedPath) {
+        appUpdateDialogState.scene = 'ready-file'
+        appUpdateDialogState.visible = true
+        return
       }
-    })
+    } catch {
+      /* ignore */
+    }
+
+    // 3. 展示 Apple 风格版本更新概览 Sheet
+    appUpdateDialogState.scene = 'available'
+    appUpdateDialogState.selectedMode = updateInfo.supportsDifferential ? 'differential' : 'full'
+    appUpdateDialogState.visible = true
   }
 
-  // 询问用户选择更新方式 (差分/全量)
-  private askModeAndDownload() {
-    const dialog = DialogPlugin.confirm({
-      header: '选择更新方式',
-      body: () => {
-        const content =
-          '差分更新: 仅下载变化的部分,体积小、速度快,推荐使用\n\n全量更新: 重新下载完整安装包,适用于差分失败时的备用方案'
-        return h(
-          'div',
-          { style: 'white-space: pre-line; max-height: 60vh; overflow-y: auto' },
-          content
-        )
-      },
-      confirmBtn: '差分更新 (推荐)',
-      cancelBtn: '全量更新',
-      onConfirm: () => {
-        this.downloadUpdate('differential')
-        dialog.hide()
-      },
-      onCancel: () => {
-        this.downloadUpdate('full')
-        dialog.hide()
-      }
-    })
-  }
-
-  // 显示无更新通知
   private showNoUpdateNotification() {
     NotifyPlugin.info({
       title: '已是最新版本',
       content: '当前已是最新版本，无需更新',
+      closeBtn: true,
       duration: 1500
     })
   }
 
-  // 处理下载开始事件
   private handleDownloadStarted(updateInfo: UpdateInfo) {
     downloadState.isDownloading = false
     downloadState.updateInfo = updateInfo
@@ -294,46 +317,31 @@ export class AutoUpdateService {
     NotifyPlugin.info({
       title: '开始下载更新',
       content: isDifferential
-        ? '正在以差分方式下载,完成后将提示安装'
+        ? '正在以静默差分方式下载，完成后将提示安装'
         : '已加入下载管理，可在“下载管理”查看进度',
       duration: 3000
     })
   }
 
-  // 更新下载进度状态
   private showDownloadProgressNotification(progress: DownloadProgress) {
-    // 已迁移到下载管理，保持兼容但不再显示覆盖层
     downloadState.progress = progress
   }
 
-  // 显示更新下载完成对话框
   private showUpdateDownloadedDialog() {
-    // 更新下载状态
     downloadState.isDownloading = false
     downloadState.progress.percent = 100
-
-    DialogPlugin.confirm({
-      header: '更新下载完成',
-      body: '新版本已下载完成，是否立即重启应用以完成更新？',
-      confirmBtn: '立即重启',
-      cancelBtn: '稍后重启',
-      onConfirm: () => {
-        this.quitAndInstall()
-      },
-      onCancel: () => {
-        console.log('用户选择稍后重启')
-      }
-    })
+    appUpdateDialogState.updateInfo = downloadState.updateInfo
+    appUpdateDialogState.scene = 'downloaded'
+    appUpdateDialogState.visible = true
   }
 
-  // 显示更新错误通知
   private showUpdateErrorNotification(
     error: string | { code?: string; message?: string; raw?: string } | null | undefined
   ) {
     if (!error) {
       NotifyPlugin.error({
         title: '更新失败',
-        content: '未知错误,请稍后重试',
+        content: '未知错误，请稍后重试',
         duration: 5000
       })
       return
@@ -348,8 +356,7 @@ export class AutoUpdateService {
       return
     }
 
-    // 结构化错误: 主进程已经把 ENOTFOUND/ETIMEDOUT 等翻译成中文 message
-    const friendly = error.message || error.raw || '未知错误,请稍后重试'
+    const friendly = error.message || error.raw || '未知错误，请稍后重试'
     const lines = [friendly]
     if (error.code && friendly !== error.code) lines.push(`错误代码: ${error.code}`)
     NotifyPlugin.error({
@@ -359,17 +366,13 @@ export class AutoUpdateService {
     })
   }
 
-  // 差分下载失败,自动回退全量时的提示
   private showDifferentialFallbackNotification(reason?: string) {
     NotifyPlugin.warning({
       title: '差分更新失败',
-      content: `${reason || '差分下载失败'}, 已自动切换到全量下载`,
+      content: `${reason || '差分下载失败'}，已自动切换到全量下载`,
       duration: 4000
     })
   }
-
-  // 格式化字节大小
 }
 
-// 导出单例实例
 export const autoUpdateService = AutoUpdateService.getInstance()

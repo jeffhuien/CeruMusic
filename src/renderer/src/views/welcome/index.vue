@@ -49,6 +49,7 @@
             <div class="progress-track">
               <div class="progress-bar" :style="{ width: progressWidth }"></div>
             </div>
+            <t-button v-if="startupError" variant="text" @click="prepareStartup">重新加载</t-button>
           </div>
         </div>
       </div>
@@ -60,9 +61,12 @@
 </template>
 
 <script setup lang="ts">
+import { desktopBridge } from '@renderer/services/desktopBridge'
 import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { startupHomeAvailable, refreshPluginContributions } from '@renderer/services/pluginState'
+import { musicStartupReady } from '@renderer/services/musicDataPersistence'
+import { startupNeedsRepair } from '@renderer/services/musicDataRepair'
 import { useRouter } from 'vue-router'
-import { initPlayback } from '@renderer/utils/audio/globaPlayList'
 import { useAutoUpdate } from '@renderer/composables/useAutoUpdate'
 import { useSettingsStore } from '@renderer/store/Settings'
 import { storeToRefs } from 'pinia'
@@ -76,8 +80,8 @@ const version = ref('1.0.0')
 const loadingText = ref('正在初始化核心服务...')
 const loadingPercent = ref(0)
 
-// 保存定时器ID以便清理
-let timer: number | null = null
+const startupError = ref(false)
+let progressTimer: ReturnType<typeof setInterval> | null = null
 
 const progressWidth = computed(() => `${loadingPercent.value}%`)
 
@@ -88,79 +92,94 @@ const features = showNewYear.value
   ? ['岁岁长安', '功不唐捐', '马年吉祥', '马越新程']
   : ['Hi-Res Audio', 'Minimalist', 'Plugins', 'Offline']
 
-onMounted(async () => {
+/** 欢迎页最短展示时长：避免准备工作过快时进度条一闪而过 */
+const MIN_WELCOME_MS = 900
+
+async function prepareStartup() {
+  const startedAt = Date.now()
+  startupError.value = false
+  if (progressTimer) clearInterval(progressTimer)
+  loadingPercent.value = 0
+
+  // 进度条是「观感」而非「计量」：真实步骤（尤其缓存命中时）往往几十毫秒就完成，
+  // 直接跳到 100 会让人以为卡了一下。所以让计时器匀速推进到 90%，
+  // 真实工作结束后再平滑补齐到 100%。
+  progressTimer = setInterval(() => {
+    if (loadingPercent.value >= 90) return
+    // 固定小步长，曲线平滑；临近上限时收窄步长避免顶格后长时间不动
+    const step = loadingPercent.value > 80 ? 1.5 : 6
+    loadingPercent.value = Math.min(90, loadingPercent.value + step)
+  }, 100)
+
   // 获取版本号
   try {
-    const appVersion = await window.electron.ipcRenderer.invoke('get-app-version')
+    const appVersion = await desktopBridge.electron.ipcRenderer.invoke('get-app-version')
     if (appVersion) version.value = appVersion
   } catch (error) {
     console.warn('Failed to get app version:', error)
   }
 
-  const startTime = Date.now()
-
-  // 模拟进度条动画
-  let progress = 0
-  timer = window.setInterval(() => {
-    if (progress < 70) {
-      progress += Math.random() * 5
-      if (progress > 70) progress = 70
-      loadingPercent.value = Math.floor(progress)
-    }
-  }, 100)
-
-  // 模拟加载步骤提示
-  setTimeout(() => (loadingText.value = '加载插件系统...'), 500)
-
+  loadingText.value = '读取插件列表...'
+  loadingPercent.value = Math.max(loadingPercent.value, 15)
   try {
-    await window.electron.ipcRenderer.invoke('service-plugin-initialize-system')
+    await desktopBridge.electron.ipcRenderer.invoke('service-plugin-initialize-system')
+    loadingText.value = '恢复已启用插件和首页...'
+    loadingPercent.value = Math.max(loadingPercent.value, 35)
+    await refreshPluginContributions()
   } catch (e) {
     console.error('Plugin init failed', e)
-    loadingText.value = '初始化遇到问题'
+    loadingText.value = '插件恢复失败，请重新加载'
+    startupError.value = true
+    if (progressTimer) {
+      clearInterval(progressTimer)
+      progressTimer = null
+    }
+    return
   }
 
-  const endTime = Date.now()
-  const duration = endTime - startTime
-
-  // 动态计算等待时间
-  let waitTime = 0
-  if (duration < 2000) {
-    waitTime = 2000 - duration
-  } else {
-    waitTime = 1000
+  loadingText.value = '恢复上次歌曲和播放进度...'
+  try {
+    // 在欢迎页就把播放器装好并恢复上次歌曲（预取音频 URL / 封面 / 歌词），
+    // 这样进入首页时封面、歌词、进度都已就绪，不会「进去再慢慢加载」。
+    //
+    // 例外：若预检判定需要「数据修复」，先不加载 ——
+    // 修复会在首页弹窗进行并回滚数据，之后 reloadSnapshot 会用新数据覆盖，
+    // 提前加载等于白做一次。
+    if (startupNeedsRepair()) {
+      console.log('[启动] 检测到需要数据修复，跳过欢迎页预加载')
+    } else {
+      musicStartupReady.value = true
+      const { initPlayback } = await import('@renderer/utils/audio/globaPlayList')
+      await initPlayback()
+    }
+  } catch (error) {
+    // Playback restoration is best-effort; the home page can still be used.
+    console.warn('恢复播放状态失败:', error)
   }
-  loadingPercent.value = 80
-  loadingText.value = '加载歌曲资源...'
 
-  initPlayback()
-    .catch((e) => console.error('initPlayback failed', e))
-    .finally(() => {
-      setTimeout(() => {
-        if (timer) {
-          clearInterval(timer)
-          timer = null
-        }
-        loadingPercent.value = 100
-        loadingText.value = '准备就绪...'
-        setTimeout(() => {
-          router.replace('/home').then(() => {
-            if (settings.value.autoUpdate) {
-              setTimeout(() => {
-                checkForUpdates()
-              }, 2000)
-            }
-          })
-        }, 200)
-      }, waitTime)
-    })
-})
+  // 停掉自动推进。CSS 已有 `transition: width .3s ease-out`，直接设为 100 即可平滑补齐。
+  if (progressTimer) {
+    clearInterval(progressTimer)
+    progressTimer = null
+  }
+  loadingText.value = '准备就绪'
 
-// 清理定时器，防止路由快速切换时内存泄漏
+  // 保底展示时长：工作太快时也让进度条至少走完一段，避免闪烁感
+  const elapsed = Date.now() - startedAt
+  if (elapsed < MIN_WELCOME_MS) {
+    await new Promise((resolve) => setTimeout(resolve, MIN_WELCOME_MS - elapsed))
+  }
+
+  loadingPercent.value = 100
+  // 等 CSS 过渡走完再切页，避免进度条还没到头的瞬间就跳走
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  await router.replace(startupHomeAvailable.value ? '/home/find' : '/home/local')
+  if (settings.value.autoUpdate) void checkForUpdates()
+}
+onMounted(prepareStartup)
 onUnmounted(() => {
-  if (timer) {
-    clearInterval(timer)
-    timer = null
-  }
+  if (progressTimer) clearInterval(progressTimer)
+  progressTimer = null
 })
 </script>
 

@@ -1,6 +1,9 @@
-import { resolve } from 'path'
+import { dirname, resolve } from 'path'
+import { readFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { defineConfig } from 'electron-vite'
 import vue from '@vitejs/plugin-vue'
+import { build as buildBrowserLibrary, type Plugin } from 'vite'
 import vueDevTools from 'vite-plugin-vue-devtools'
 import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
@@ -8,9 +11,81 @@ import { TDesignResolver } from '@tdesign-vue-next/auto-import-resolver'
 import wasm from 'vite-plugin-wasm'
 import { NaiveUiResolver } from 'unplugin-vue-components/resolvers'
 import topLevelAwait from 'vite-plugin-top-level-await'
-import UnoCSS from 'unocss/vite'
-export default defineConfig({
+
+function fixSignalsmithBufferPlayback(): Plugin {
+  const moduleId = 'virtual:ceru-karaoke-stretch'
+  const resolvedId = '\0' + moduleId
+  return {
+    name: 'signalsmith-buffer-playback',
+    resolveId(id) {
+      return id === moduleId ? resolvedId : null
+    },
+    async load(id) {
+      if (id !== resolvedId) return
+      const require = createRequire(resolve('package.json'))
+      const entry = resolve(dirname(require.resolve('signalsmith-stretch')), 'SignalsmithStretch.mjs')
+      this.addWatchFile(entry)
+      const code = await readFile(entry, 'utf8')
+
+      // Signalsmith 1.3.2 reuses the first block's source index at each boundary.
+      // Intersect each queued buffer with the requested window before copying.
+      const start = code.indexOf('let blockSamples = 0;')
+      const end = code.indexOf('// constantly seeking', start)
+      if (start < 0 || end < 0) this.error('Review the Signalsmith buffered playback fix')
+      return code.slice(0, start) + `
+        const windowStart = inputSamplesEnd - this.bufferLength;
+        buffers.forEach(buffer => buffer.fill(0));
+        let start = this.audioBuffersStart;
+        for (const block of this.audioBuffers) {
+          const end = start + block[0].length;
+          const from = Math.max(start, windowStart);
+          const to = Math.min(end, inputSamplesEnd);
+          if (from < to) {
+            buffers.forEach((buffer, channel) => {
+              buffer.set(block[channel].subarray(from - start, to - start), from - windowStart);
+            });
+          }
+          if (end >= inputSamplesEnd) break;
+          start = end;
+        }
+
+        ` + code.slice(end)
+    }
+  }
+}
+
+function desktopViewLibrary(): Plugin {
+  const entry = resolve(__dirname, 'src/renderer/src/plugin/desktopComponents.ts')
+  return {
+    name: 'desktop-player-view-library',
+    async buildStart() {
+      this.addWatchFile(entry)
+      const result = await buildBrowserLibrary({
+        root: __dirname,
+        configFile: false,
+        publicDir: false,
+        plugins: [vue()],
+        build: {
+          write: false,
+          lib: { entry, formats: ['iife'], name: 'DesktopComponents' },
+          rollupOptions: { external: ['vue'], output: { globals: { vue: 'desktopVue' }, exports: 'named' } }
+        }
+      })
+      const files = (Array.isArray(result) ? result : [result]).flatMap(part => 'output' in part ? part.output : [])
+      const entryChunk = files.find(file => file.type === 'chunk' && file.isEntry)
+      const stylesheet = files.find(file => file.type === 'asset' && file.fileName.endsWith('.css'))
+      if (entryChunk?.type !== 'chunk' || stylesheet?.type !== 'asset') throw Error('Missing desktop component library output')
+      for (const id of entryChunk.moduleIds) if (!id.startsWith('\0')) this.addWatchFile(id.split('?')[0])
+      this.emitFile({ type: 'asset', fileName: 'desktop-components.json', source: JSON.stringify({
+        factory: 'function(desktopVue){' + entryChunk.code + '\nreturn DesktopComponents}',
+        styles: Buffer.from(stylesheet.source).toString('utf8')
+      }) })
+    }
+  }
+}
+export default defineConfig(({ command }) => ({
   main: {
+    plugins: [desktopViewLibrary()],
     resolve: {
       alias: {
         '@common': resolve('src/common')
@@ -20,8 +95,8 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
-          downloadWorker: resolve(__dirname, 'src/main/workers/downloadWorker.ts'),
-          pluginWorker: resolve(__dirname, 'src/main/services/plugin/manager/pluginWorker.ts')
+          karaokeWorker: resolve(__dirname, 'src/main/workers/karaokeWorker.ts'),
+          downloadWorker: resolve(__dirname, 'src/main/workers/downloadWorker.ts')
         },
         output: {
           entryFileNames: '[name].js',
@@ -40,6 +115,11 @@ export default defineConfig({
     }
   },
   preload: {
+    build: {
+      // Sandboxed preload has Electron's restricted require. Bundle its JS helper.
+      externalizeDeps: { exclude: ['@electron-toolkit/preload'] },
+      rollupOptions: { input: { index: resolve('src/preload/index.ts'), guest: resolve('src/preload/guest.ts') } }
+    },
     resolve: {
       alias: {
         '@common': resolve('src/common')
@@ -47,6 +127,9 @@ export default defineConfig({
     }
   },
   renderer: {
+    optimizeDeps: {
+      include: ['@applemusic-like-lyrics/core', '@applemusic-like-lyrics/vue', 'qrcode']
+    },
     build: {
       chunkSizeWarningLimit: 1000,
       minify: 'terser',
@@ -83,6 +166,11 @@ export default defineConfig({
            */
           manualChunks(id: string) {
             if (!id.includes('node_modules')) return undefined
+            // The injected Vue SDK imports TDesign at module initialization.
+            // Keep it beside TDesign to avoid a misc -> TDesign -> misc cycle.
+            if (/[\\/]@shiqianjiang[\\/]ceru-plugin-sdk[\\/]dist[\\/]vue[\\/]/.test(id)) {
+              return 'vendor-tdesign'
+            }
             // 匹配优先级从特定到一般
             if (
               /[\\/]node_modules[\\/]@vue[\\/]/.test(id) ||
@@ -124,7 +212,7 @@ export default defineConfig({
       }
     },
     plugins: [
-      UnoCSS(),
+      fixSignalsmithBufferPlayback(),
       vue(),
       vueDevTools(),
       wasm(),
@@ -138,10 +226,11 @@ export default defineConfig({
         imports: [
           'vue',
           {
-            'naive-ui': ['useDialog', 'useMessage', 'useNotification', 'useLoadingBar']
+            'naive-ui': ['useDialog', 'useMessage', 'useNotification', 'useLoadingBar'],
+            '@renderer/plugin/notifications': ['MessagePlugin', 'NotifyPlugin']
           }
         ],
-        dts: true
+        dts: command === 'serve'
       }),
       Components({
         resolvers: [
@@ -150,7 +239,7 @@ export default defineConfig({
           }),
           NaiveUiResolver()
         ],
-        dts: true
+        dts: command === 'serve'
       })
     ],
     base: './',
@@ -166,4 +255,4 @@ export default defineConfig({
       }
     }
   }
-})
+}))

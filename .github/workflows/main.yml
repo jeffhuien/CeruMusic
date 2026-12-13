@@ -10,8 +10,8 @@ on:
   workflow_dispatch: # 允许手动点击按钮触发构建
 
 jobs:
-  release:
-    name: build and release electron app
+  build:
+    name: Build Electron app
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false # 即使一个平台失败，其他平台继续运行
@@ -53,43 +53,49 @@ jobs:
         # 必须保留安装步骤，但由于有了上面的缓存，这一步会执行得非常快
         shell: bash
         run: |
-          npm i -g yarn
+          npm i -g yarn@1.22.22
 
-          # Temporary fix for Windows: mock npx to bypass "only-allow pnpm" script failure
-          if [ "${{ runner.os }}" == "Windows" ]; then
-            mkdir -p .fake-bin
-            echo '@echo off' > .fake-bin/npx.cmd
-            echo 'echo "Fake npx called"' >> .fake-bin/npx.cmd
-            export PATH="$PWD/.fake-bin:$PATH"
-          fi
+          yarn run setup
 
-          yarn install --frozen-lockfile
+      # Verify the Electron runtime and project-owned native modules.
+      - name: Verify Electron runtime and native modules
+        run: |
+          node scripts/check-native-runtime.cjs
+
+      # 系统媒体控件原生模块 (SMTC/MPRIS/NowPlayingInfoCenter) 需要 Rust 工具链。
+      # rust-toolchain 与 target 由 rustup 自动管理；Windows 上 runner 自带 MSVC + Windows SDK。
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Linux 上 mpris-server 依赖 D-Bus 开发库；缺 libdbus-1-dev/pkg-config 会导致
+      # `cargo build` 直接失败 (exit 101)。详见 docs/native-media-integration.md。
+      - name: Install Linux system deps for native module
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Cache Rust build artifacts
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/external-media-integration/target
+          key: ${{ runner.os }}-emi-${{ hashFiles('native/external-media-integration/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-emi-
+
+      # 必须在 electron-builder 之前编译，否则 asarUnpack 拿不到 .node。
+      - name: Build native external-media-integration module
+        run: yarn run build:native:emi
 
       - name: Build Electron App for windows
         if: matrix.os == 'windows-latest'
         run: yarn run build:win
 
-      - name: Build Electron App for macOS Intel (x64)
-        if: matrix.os == 'macos-15-intel'
-        shell: bash
-        env:
-          # macOS 代码签名 + 公证(Apple notarization)所需环境变量
-          # CSC_LINK / CSC_KEY_PASSWORD 由 electron-builder 用于导入 Developer ID Application 证书
-          # APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID 由 notarytool 用于提交公证
-          CSC_LINK: ${{ secrets.MACOS_CERTIFICATE }}
-          CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          # CI 直连 GitHub 拉 electron-builder-binaries 更稳;npmmirror 未必同步 dmg-builder 新版二进制
-          sed -i.bak '/electron_builder_binaries_mirror/d' .npmrc || true
-          yarn run build:mac:intel
-          # 重命名 mac yml,避免 arm64 那台 runner 后上传时覆盖 (后续 update-server 会自动合并)
-          if [ -f dist/latest-mac.yml ]; then mv dist/latest-mac.yml dist/latest-mac-x64.yml; fi
-
-      - name: Build Electron App for macOS Apple Silicon (arm64)
-        if: matrix.os == 'macos-latest'
+      - name: Build, sign and notarize Electron App for macOS
+        if: startsWith(matrix.os, 'macos')
         shell: bash
         env:
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE }}
@@ -97,14 +103,15 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          sed -i.bak '/electron_builder_binaries_mirror/d' .npmrc || true
-          yarn run build:mac:arm64
-          if [ -f dist/latest-mac.yml ]; then mv dist/latest-mac.yml dist/latest-mac-arm64.yml; fi
+        run: bash scripts/build-macos-release.sh
 
       - name: Build Electron App for linux
         if: matrix.os == 'ubuntu-latest'
         run: yarn run build:linux
+
+      # 在删除 unpacked 目录前检查成品，确保 asar 内的数据库/注册表模块可加载。
+      - name: Verify packaged native modules
+        run: node scripts/check-native-runtime.cjs --packaged
 
       - name: Cleanup Artifacts for Windows
         if: matrix.os == 'windows-latest'
@@ -128,43 +135,43 @@ jobs:
           name: ${{ matrix.os }}-build-artifacts
           path: dist
 
+  release:
+    name: Publish all platforms
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v6
+        with:
+          pattern: '*-build-artifacts'
+          path: dist
+          merge-multiple: true
+
       - name: Extract changelog section
-        # 从 CHANGELOG.md 中抽取当前 tag 对应的版本块作为 Release body
-        # 取从第一个 "## [vX.Y.Z]" 到下一个 "## [" 之间的内容 (不含下一个标题)
-        # 若 CHANGELOG.md 不存在 / 抽取失败,回退到 commit message
-        # 注意: 所有平台都跑这一步 —— windows/macOS runner 都内置 bash,
-        # 这样每个矩阵节点都有同一份 release-notes.md,Release 步骤无需区分平台
-        if: startsWith(github.ref, 'refs/tags/')
-        id: changelog
         shell: bash
         run: |
-          set -e
-          TAG_NAME="${GITHUB_REF#refs/tags/}"
-          NOTES_FILE="release-notes.md"
-          if [ -f CHANGELOG.md ]; then
-            awk -v tag="$TAG_NAME" '
-              BEGIN { in_block = 0 }
-              /^## \[/ {
-                if (in_block) { exit }
-                if (index($0, "[" tag "]") > 0) { in_block = 1; next }
-              }
-              in_block { print }
-            ' CHANGELOG.md > "$NOTES_FILE"
-          fi
-          if [ ! -s "$NOTES_FILE" ]; then
-            echo "⚠️  未能从 CHANGELOG.md 提取到 $TAG_NAME 的内容,回退到 commit message"
-            git log -1 --pretty=%B > "$NOTES_FILE"
-          fi
-          echo "----- Release body preview -----"
-          head -n 40 "$NOTES_FILE"
-          echo "--------------------------------"
+          bash scripts/preview-release-notes.sh "${GITHUB_REF_NAME}" > release-notes.md
+          test -s release-notes.md
 
-      - name: Release
-        # 只有在推送 Tag (v*) 时才触发真正的 GitHub Release 发布
+      - name: Verify platform release downloads
+        shell: bash
+        run: |
+          for asset in latest.yml latest-mac-x64.yml latest-mac-arm64.yml latest-linux.yml; do
+            test -s "dist/$asset"
+          done
+          compgen -G 'dist/*-win-x64-setup.exe' > /dev/null
+          compgen -G 'dist/*-x64.dmg' > /dev/null
+          compgen -G 'dist/*-arm64.dmg' > /dev/null
+          compgen -G 'dist/*-linux-x64.AppImage' > /dev/null
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
-        if: startsWith(github.ref, 'refs/tags/')
         with:
           files: 'dist/**'
           body_path: release-notes.md
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

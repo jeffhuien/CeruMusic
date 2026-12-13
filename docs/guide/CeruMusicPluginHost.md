@@ -4,6 +4,10 @@ layout: doc
 
 # CeruMusicPluginHost 使用文档
 
+::: warning 插件 1.0 历史 Host
+本页记录 v1 的 CeruMusicPluginHost，适用于澜音 **1.14.1 等使用 v1 的版本**。澜音 **2.0 起**使用插件 v2，请从 [v2 开发指南](/guide/plugins/v2/) 和 [宿主支持表](/guide/plugins/v2/host-services)开始。
+:::
+
 ## 概述
 
 CeruMusicPluginHost 是一个用于加载和执行 CeruMusic 插件的 JavaScript 引擎。它提供了一个安全的沙箱环境来运行插件代码，并提供标准化的 API 接口。

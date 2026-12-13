@@ -1,4 +1,26 @@
 <script setup lang="ts">
+import ScrollingText from './ScrollingText.vue'
+import { verifyTrackDuration } from '@common/trackDuration'
+import PlaybackTraceDialog from './PlaybackTraceDialog.vue'
+
+import type { DropdownMenuProps, DropdownOption } from 'naive-ui'
+import type { SongList as Playlist } from '@common/types/songList'
+import PostCreateDialog from '@renderer/components/community/PostCreateDialog.vue'
+import {
+  closeCommunityShare,
+  communityShareDraft,
+  communityShareEvents,
+  openCommunityShare
+} from '@renderer/services/communityShareDraft'
+import { loadWritablePlaylists } from '@renderer/services/writablePlaylists'
+import { changePlaylistTracks } from '@renderer/services/playlistTrackChanges'
+import { trackMenuCapabilities } from '@renderer/services/trackMenuCapabilities'
+
+import { desktopBridge } from '@renderer/services/desktopBridge'
+import { restoredSong, songKey, type MusicItem } from '@common/musicItem'
+import { runTrackLike } from '@renderer/plugin/operations'
+import { favoriteChanged,applyTrackFavorite } from '@renderer/services/trackFavorites'
+import { getQualityDisplayName } from '@common/utils/quality'
 import {
   ref,
   computed,
@@ -14,25 +36,39 @@ import {
 import { ControlAudioStore } from '@renderer/store/ControlAudio'
 import { LocalUserDetailStore } from '@renderer/store/LocalUserDetail'
 import { useGlobalPlayStatusStore } from '@renderer/store/GlobalPlayStatus'
+import { usePlaySettingStore } from '@renderer/store'
 import icons from '../../assets/icon_font/icons'
 const { liebiao, shengyin } = icons
 import { storeToRefs } from 'pinia'
 import FullPlay from './FullPlay.vue'
 import PlaylistDrawer from './PlaylistDrawer.vue'
+import { useRightSideDrawer } from '@renderer/composables/useRightSideDrawer'
+import KaraokePanel from './KaraokePanel.vue'
+import { useRouter } from 'vue-router'
+import { MicrophoneIcon } from 'tdesign-icons-vue-next'
+const karaokeRouter = useRouter()
+const showKaraoke = ref(false)
+const moreAnchor = ref<HTMLElement | null>(null)
+function openModelDownloads() {
+  showKaraoke.value = false
+  showFullPlay.value = false
+  void karaokeRouter.push('/home/download')
+}
 import { PlayMode } from '@renderer/types/audio'
-import { MessagePlugin, DialogPlugin, InputNumber as TInputNumber } from 'tdesign-vue-next'
+import { DialogPlugin, InputNumber as TInputNumber } from 'tdesign-vue-next'
+import { MessagePlugin } from '@renderer/plugin/notifications'
 import {
   playNext,
   playPrevious,
   updatePlayMode,
   togglePlayPause,
+  replacePlaybackQuality,
   isLoadingSong,
   setVolume,
   seekTo,
   playSong,
   playMode
 } from '@renderer/utils/audio/globaPlayList'
-import songCover from '@renderer/assets/images/song.jpg'
 import { downloadSingleSong } from '@renderer/utils/audio/download'
 import {
   HeartIcon,
@@ -46,122 +82,37 @@ import {
   TimeIcon,
   UsergroupIcon,
   EditIcon,
-  RefreshIcon
+  RefreshIcon,
+  InfoCircleIcon,
+  LinkIcon,
+  FolderIcon
 } from 'tdesign-icons-vue-next'
 import _ from 'lodash'
 import { songListAPI } from '@renderer/api/songList'
 import { useDlnaStore } from '@renderer/store/dlna'
 import { crossfadeState, crossfadeManager } from '@renderer/utils/audio/crossfade'
 import CrossfadeHint from './CrossfadeHint.vue'
+import PlayerCover from './PlayerCover.vue'
 import ShareSongDialog from '@renderer/components/Share/ShareSongDialog.vue'
 import ListenTogetherEntryDialog from '@renderer/components/ListenTogether/ListenTogetherEntryDialog.vue'
 import { useListenTogetherStore } from '@renderer/store/ListenTogether'
 import { useLyricExtrasStore } from '@renderer/store/LyricExtras'
 import { getSongRealUrl } from '@renderer/utils/playlist/playlistManager'
-import { waitForAudioReady } from '@renderer/utils/audio/audioHelpers'
 
 const dlnaStore = useDlnaStore()
 const controlAudio = ControlAudioStore()
 const localUserStore = LocalUserDetailStore()
 const globalPlayStatus = useGlobalPlayStatusStore()
+const playSetting = usePlaySettingStore()
 const lyricExtrasStore = useLyricExtrasStore()
 const { Audio } = storeToRefs(controlAudio)
 const { list, userInfo } = storeToRefs(localUserStore)
 const { player } = storeToRefs(globalPlayStatus)
 const songInfo = computed(() => player.value.songInfo || ({} as any))
-
-const {} = controlAudio
-
-watch(
-  () => dlnaStore.currentDevice,
-  (device) => {
-    if (Audio.value.audio) {
-      Audio.value.audio.muted = !!device
-    }
-  },
-  { immediate: true }
+const currentTrack = computed<MusicItem | undefined>(() =>
+  songInfo.value.songmid == null || songInfo.value.songmid === '' ? undefined : songInfo.value
 )
-
-let dlnaSyncInterval: any = null
-
-watch(
-  () => dlnaStore.currentDevice,
-  (device) => {
-    if (device) {
-      if (!dlnaSyncInterval) {
-        dlnaSyncInterval = setInterval(async () => {
-          if (Audio.value.isPlay) {
-            const position = await dlnaStore.getPosition()
-            if (position && typeof position === 'number') {
-              // Only sync if the difference is more than 2 seconds to avoid jitter
-              if (Math.abs(Audio.value.currentTime - position) > 2) {
-                if (Audio.value.audio) {
-                  Audio.value.audio.currentTime = position
-                }
-              }
-            }
-          }
-        }, 1000)
-      }
-    } else {
-      if (dlnaSyncInterval) {
-        clearInterval(dlnaSyncInterval)
-        dlnaSyncInterval = null
-      }
-    }
-  }
-)
-
-watch(
-  () => Audio.value.audio,
-  (newAudio) => {
-    if (newAudio && dlnaStore.currentDevice) {
-      newAudio.muted = true
-    }
-  }
-)
-
-watch(
-  () => Audio.value.url,
-  (newUrl) => {
-    if (dlnaStore.currentDevice && newUrl) {
-      if (Audio.value.audio) {
-        Audio.value.audio.pause() // Pause locally while TV loads
-      }
-      dlnaStore.play(newUrl, songInfo.value.name || 'CeruMusic').then(() => {
-        // After loading on TV, sync and play
-        setTimeout(async () => {
-          if (Audio.value.audio) {
-            const pos = await dlnaStore.getPosition()
-            if (pos && typeof pos === 'number') {
-              Audio.value.audio.currentTime = pos
-            }
-            Audio.value.audio.play().catch(() => {})
-          }
-        }, 1500)
-      })
-    }
-  }
-)
-
-watch(
-  () => Audio.value.isPlay,
-  (isPlay) => {
-    if (dlnaStore.currentDevice) {
-      if (isPlay) dlnaStore.resume()
-      else dlnaStore.pause()
-    }
-  }
-)
-
-watch(
-  () => Audio.value.volume,
-  (newVol) => {
-    if (dlnaStore.currentDevice) {
-      dlnaStore.setVolume(newVol)
-    }
-  }
-)
+const trackCapabilities = computed(() => trackMenuCapabilities(currentTrack.value))
 
 // 当前歌曲是否已在“我的喜欢”
 const likeState = ref(false)
@@ -175,14 +126,17 @@ const refreshLikeState = async () => {
       return
     }
     if (!cachedFavoritesId) {
-      const favIdRes = await window.api.songList.getFavoritesId()
+      const favIdRes = await desktopBridge.api.songList.getFavoritesId()
       cachedFavoritesId = (favIdRes && favIdRes.data) || null
     }
     if (!cachedFavoritesId) {
       likeState.value = false
       return
     }
-    const hasRes = await songListAPI.hasSong(cachedFavoritesId, userInfo.value.lastPlaySongId)
+    const hasRes = await songListAPI.hasSong(
+      cachedFavoritesId,
+      userInfo.value.lastPlaySongKey || userInfo.value.lastPlaySongId
+    )
     likeState.value = !!(hasRes.success && hasRes.data)
   } catch {
     likeState.value = false
@@ -190,18 +144,18 @@ const refreshLikeState = async () => {
 }
 
 watch(
-  () => userInfo.value.lastPlaySongId,
+  () => userInfo.value.lastPlaySongKey || userInfo.value.lastPlaySongId,
   () => refreshLikeState()
 )
 onMounted(() => refreshLikeState())
 
 // === Windows 任务栏缩略图工具栏（Thumbnail Toolbar）状态同步 ===
-const thumbarApi = (window as any).api?.thumbar
+const thumbarApi = (desktopBridge as any).api?.thumbar
 let removeThumbarToggleLikeListener: (() => void) | null = null
 
 // === 窗口标题 + 任务栏/Dock 进度条同步 ===
 // 启动默认标题在 App.vue 推一次,这里只在有歌时切换"歌名 - 歌手",无歌回退默认名。
-const appApi = (window as any).api?.app
+const appApi = (desktopBridge as any).api?.app
 const DEFAULT_WINDOW_TITLE = '澜音 Ceru Music'
 const pushWindowTitle = () => {
   if (!appApi?.setTitle) return
@@ -220,7 +174,8 @@ const pushWindowProgress = (force = false) => {
   if (!appApi?.setProgress) return
   const info: any = songInfo.value || {}
   const dur = Audio.value.duration || 0
-  const cur = Audio.value.currentTime || 0
+  // 直读音频元素实时时间：窗口后台被节流时，store 的 currentTime 会冻结/降频
+  const cur = Audio.value.audio?.currentTime ?? Audio.value.currentTime ?? 0
   if (!info.songmid || !dur || !isFinite(dur)) {
     appApi.setProgress(-1)
     lastProgressPushAt = 0
@@ -237,6 +192,20 @@ const blobOrUrlToDataUrl = async (src: string): Promise<string | null> => {
   if (!src) return null
   if (src.startsWith('data:')) return src
   try {
+    if (src.startsWith('blob:')) {
+      // Load through img-src instead of opening a fetch connection to a blob URL.
+      const image = new Image()
+      image.src = src
+      await image.decode()
+      const canvas = document.createElement('canvas')
+      const scale = Math.min(1, 512 / Math.max(image.naturalWidth, image.naturalHeight))
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+      const context = canvas.getContext('2d')
+      if (!context) return null
+      context.drawImage(image, 0, 0, canvas.width, canvas.height)
+      return canvas.toDataURL('image/png')
+    }
     const resp = await fetch(src)
     const blob = await resp.blob()
     return await new Promise<string | null>((resolve) => {
@@ -296,20 +265,25 @@ watch(
 )
 watch(
   () => player.value.cover,
-  async (cover) => {
+  async (cover, _previous, onCleanup) => {
     if (!thumbarApi?.setCover) return
-    if (!cover) {
-      thumbarApi.setCover(null)
+    if (!cover || cover.startsWith('ceru-cover://')) {
+      thumbarApi.setCover(cover || null)
       return
     }
+    let current = true
+    onCleanup(() => { current = false })
     const dataUrl = await blobOrUrlToDataUrl(cover)
-    if (dataUrl) thumbarApi.setCover(dataUrl)
+    if (current) thumbarApi.setCover(dataUrl)
   },
   { immediate: true }
 )
 
 const showFullPlay = ref(false)
 const showComments = ref(false)
+watch(() => trackCapabilities.value.comments, (available) => {
+  if (!available) showComments.value = false
+})
 
 const toggleComments = () => {
   showComments.value = !showComments.value
@@ -329,24 +303,24 @@ const desktopLyricLocked = ref(false)
 const toggleDesktopLyric = async () => {
   try {
     if (!desktopLyricOpen.value) {
-      window.electron?.ipcRenderer?.send?.('change-desktop-lyric', true)
+      desktopBridge.electron?.ipcRenderer?.send?.('change-desktop-lyric', true)
       desktopLyricOpen.value = true
       // 恢复最新锁定状态
-      const lock = await window.electron?.ipcRenderer?.invoke?.('get-lyric-lock-state')
+      const lock = await desktopBridge.electron?.ipcRenderer?.invoke?.('get-lyric-lock-state')
       desktopLyricLocked.value = !!lock
       return
     }
     // 已打开
-    const lock = await window.electron?.ipcRenderer?.invoke?.('get-lyric-lock-state')
+    const lock = await desktopBridge.electron?.ipcRenderer?.invoke?.('get-lyric-lock-state')
     desktopLyricLocked.value = !!lock
     if (desktopLyricLocked.value) {
       // 先解锁，本次不关闭
-      window.electron?.ipcRenderer?.send?.('toogleDesktopLyricLock', false)
+      desktopBridge.electron?.ipcRenderer?.send?.('toogleDesktopLyricLock', false)
       desktopLyricLocked.value = false
       return
     }
     // 未锁定则关闭
-    window.electron?.ipcRenderer?.send?.('change-desktop-lyric', false)
+    desktopBridge.electron?.ipcRenderer?.send?.('change-desktop-lyric', false)
     desktopLyricOpen.value = false
   } catch (e) {
     console.error('切换桌面歌词失败:', e)
@@ -387,7 +361,7 @@ const isDraggingVolume = ref(false)
 const volumeValue = computed({
   get: () => Audio.value.volume,
   set: (val) => {
-    setVolume(val)
+    void setVolume(val).catch(console.warn)
   }
 })
 
@@ -461,6 +435,7 @@ const currentSongId = computed(() => userInfo.value.lastPlaySongId)
 const closePlaylist = () => {
   showPlaylist.value = false
 }
+useRightSideDrawer('playlist', showPlaylist, closePlaylist)
 
 // 播放上一首
 // 上一首/下一首由全局播放管理器提供
@@ -477,10 +452,42 @@ let closePlaylistHandler: (() => void) | null = null
 let unsubSlotSwap: (() => void) | null = null
 let unsubCanPlay: (() => void) | null = null
 
-function globalControls(e) {
-  console.log('全局:', e)
-  if (e.detail.name === 'toggleFullPlay') {
+function globalControls(e: any) {
+  const detail = e?.detail || {}
+  if (detail.name === 'toggleFullPlay') {
     toggleFullPlay()
+  } else if (detail.name === 'setFullPlay') {
+    const wantOpen = Boolean(detail.open)
+    if (wantOpen && !songInfo.value.songmid) return
+    showFullPlay.value = wantOpen
+    isFull = wantOpen
+  } else if (detail.name === 'setCommentsOverlay') {
+    const wantOpen = Boolean(detail.open)
+    if (wantOpen && !songInfo.value.songmid) return
+    showComments.value = wantOpen
+    if (wantOpen && !showFullPlay.value) {
+      showFullPlay.value = true
+      isFull = true
+    }
+  } else if (detail.name === 'setKaraokeOverlay') {
+    const wantOpen = Boolean(detail.open)
+    if (wantOpen && !songInfo.value.songmid) return
+    showKaraoke.value = wantOpen
+  } else if (detail.name === 'setPlaybackTrace') {
+    const wantOpen = Boolean(detail.open)
+    if (wantOpen && !songInfo.value.songmid) return
+    showPlaybackTrace.value = wantOpen
+  } else if (detail.name === 'setPlaybackRate') {
+    const rate = Number(detail.rate)
+    if (Number.isFinite(rate) && rate > 0) {
+      setPlaybackRate(rate)
+    }
+  } else if (detail.name === 'switchLiveQuality') {
+    if (typeof detail.quality === 'string' && detail.quality.trim()) {
+      void switchQuality(detail.quality.trim())
+    }
+  } else if (detail.name === 'toggleLike') {
+    void onToggleLike('shortcut')
   }
 }
 
@@ -492,7 +499,7 @@ onMounted(async () => {
   lyricOpenChangeHandler = async (_: any, visible: boolean) => {
     desktopLyricOpen.value = !!visible
     if (desktopLyricOpen.value) {
-      const lock = await window.electron?.ipcRenderer?.invoke?.('get-lyric-lock-state')
+      const lock = await desktopBridge.electron?.ipcRenderer?.invoke?.('get-lyric-lock-state')
       desktopLyricLocked.value = !!lock
     } else {
       desktopLyricLocked.value = false
@@ -502,14 +509,14 @@ onMounted(async () => {
     desktopLyricOpen.value = false
     desktopLyricLocked.value = false
   }
-  window.electron?.ipcRenderer?.on?.('toogleDesktopLyricLock', lyricLockHandler)
-  window.electron?.ipcRenderer?.on?.('desktop-lyric-open-change', lyricOpenChangeHandler)
-  window.electron?.ipcRenderer?.on?.('closeDesktopLyric', lyricCloseHandler)
+  desktopBridge.electron?.ipcRenderer?.on?.('toogleDesktopLyricLock', lyricLockHandler)
+  desktopBridge.electron?.ipcRenderer?.on?.('desktop-lyric-open-change', lyricOpenChangeHandler)
+  desktopBridge.electron?.ipcRenderer?.on?.('closeDesktopLyric', lyricCloseHandler)
   // 初始化同步当前打开与锁定状态
   try {
-    const open = await window.electron?.ipcRenderer?.invoke?.('get-lyric-open-state')
+    const open = await desktopBridge.electron?.ipcRenderer?.invoke?.('get-lyric-open-state')
     desktopLyricOpen.value = !!open
-    const lock = await window.electron?.ipcRenderer?.invoke?.('get-lyric-lock-state')
+    const lock = await desktopBridge.electron?.ipcRenderer?.invoke?.('get-lyric-lock-state')
     desktopLyricLocked.value = !!lock
   } catch {}
   window.addEventListener('global-music-control', globalControls)
@@ -533,7 +540,7 @@ onMounted(async () => {
   // 任务栏缩略图喜欢按钮点击 -> 触发本地喜欢切换
   if (thumbarApi?.onToggleLike) {
     removeThumbarToggleLikeListener = thumbarApi.onToggleLike(() => {
-      onToggleLike().catch(() => {})
+      onToggleLike('shortcut').catch(() => {})
     })
   }
   // 首次推送状态
@@ -543,16 +550,16 @@ onMounted(async () => {
 // 组件卸载时清理
 onUnmounted(() => {
   if (lyricLockHandler) {
-    window.electron?.ipcRenderer?.removeListener?.('toogleDesktopLyricLock', lyricLockHandler)
+    desktopBridge.electron?.ipcRenderer?.removeListener?.('toogleDesktopLyricLock', lyricLockHandler)
   }
   if (lyricOpenChangeHandler) {
-    window.electron?.ipcRenderer?.removeListener?.(
+    desktopBridge.electron?.ipcRenderer?.removeListener?.(
       'desktop-lyric-open-change',
       lyricOpenChangeHandler
     )
   }
   if (lyricCloseHandler) {
-    window.electron?.ipcRenderer?.removeListener?.('closeDesktopLyric', lyricCloseHandler)
+    desktopBridge.electron?.ipcRenderer?.removeListener?.('closeDesktopLyric', lyricCloseHandler)
   }
   window.removeEventListener('global-music-control', globalControls)
   if (openPlaylistHandler) window.removeEventListener('open-playlist', openPlaylistHandler)
@@ -606,6 +613,7 @@ onActivated(async () => {
 // 组件被停用时（缓存但不销毁）
 onDeactivated(() => {
   console.log('PlayMusic组件被停用')
+  showKaraoke.value = false
   // 仅记录状态，不主动暂停，避免页面切换导致音乐暂停
   // wasPlaying = Audio.value.isPlay
   isFull = showFullPlay.value
@@ -616,7 +624,7 @@ watch(
   () => userInfo.value.volume,
   (newVolume) => {
     if (newVolume !== undefined) {
-      setVolume(newVolume)
+      if (Audio.value.volume !== newVolume) controlAudio.setVolume(newVolume)
     }
   },
   { immediate: true }
@@ -635,74 +643,32 @@ const handleIdleChange = (idle: boolean) => {
 }
 
 // 左侧操作：喜欢/取消喜欢（支持切换）
-const onToggleLike = async () => {
+const onFavoriteChanged = (event:Event) => {
+  const {id,identity,liked}=(event as CustomEvent).detail
+  cachedFavoritesId=id
+  const current=restoredSong(list.value,userInfo.value,songInfo.value)
+  if (current && songKey(current)===identity) likeState.value=liked
+}
+onMounted(()=>favoriteChanged.addEventListener('change',onFavoriteChanged))
+onUnmounted(()=>favoriteChanged.removeEventListener('change',onFavoriteChanged))
+const onToggleLike = async (location:'player'|'shortcut'='player') => {
   try {
-    // 获取当前播放歌曲对象
-    const currentSong = list.value.find((s) => s.songmid === userInfo.value.lastPlaySongId)
-    if (!currentSong) {
-      MessagePlugin.warning('当前没有正在播放的歌曲')
-      return
-    }
-
-    // 读取持久化的“我的喜欢”歌单ID
-    const favIdRes = await window.api.songList.getFavoritesId()
-    let favoritesId: string | null = (favIdRes && favIdRes.data) || null
-
-    // 如果已有ID但歌单不存在，则置空
-    if (favoritesId) {
-      const existsRes = await songListAPI.exists(favoritesId)
-      if (!existsRes.success || !existsRes.data) {
-        favoritesId = null
+    const current=restoredSong(list.value,userInfo.value,songInfo.value)
+    if (!current) {MessagePlugin.warning('当前没有正在播放的歌曲');return}
+    await runTrackLike(current,!likeState.value,location,list.value,async (song,liked)=>{
+      const previous=await applyTrackFavorite(song,liked)
+      /* 界面内点击静默(按钮本身已有状态反馈);
+       * 全局快捷键 / 任务栏缩略图触发时窗口可能不在前台,改用系统通知。 */
+      if (previous!==liked && location==='shortcut') {
+        const name=song.name || '未知歌曲'
+        const what=song.singer ? `${name}-${song.singer}` : name
+        void desktopBridge.api?.systemNotification
+          ?.show(liked ? '已喜欢' : '已取消喜欢', `${what} Ciallo～(∠・ω )⌒☆`)
+          ?.catch(() => {})
       }
-    }
-
-    // 如果没有ID，尝试查找同名歌单；找不到则创建
-    if (!favoritesId) {
-      const searchRes = await songListAPI.search('我的喜欢', 'local')
-      if (searchRes.success && Array.isArray(searchRes.data)) {
-        const exact = searchRes.data.find((pl) => pl.name === '我的喜欢' && pl.source === 'local')
-        favoritesId = exact?.id || null
-      }
-      if (!favoritesId) {
-        const createRes = await songListAPI.create('我的喜欢', '', 'local')
-        if (!createRes.success || !createRes.data?.id) {
-          MessagePlugin.error(createRes.error || '创建“我的喜欢”失败')
-          return
-        }
-        favoritesId = createRes.data.id
-      }
-      // 持久化ID到主进程配置
-      await window.api.songList.setFavoritesId(favoritesId)
-    }
-    cachedFavoritesId = favoritesId
-
-    // 根据当前状态决定添加或移除
-    if (likeState.value) {
-      const removeRes = await songListAPI.removeSong(
-        favoritesId!,
-        userInfo.value.lastPlaySongId as any
-      )
-      if (removeRes.success && removeRes.data) {
-        likeState.value = false
-        // MessagePlugin.success('已取消喜欢')
-      } else {
-        MessagePlugin.error(removeRes.error || '取消喜欢失败')
-      }
-    } else {
-      const addRes = await songListAPI.addSongs(favoritesId!, [
-        _.cloneDeep(toRaw(currentSong)) as any
-      ])
-      if (addRes.success) {
-        likeState.value = true
-        // MessagePlugin.success('已添加到“我的喜欢”')
-      } else {
-        MessagePlugin.error(addRes.error || '添加到“我的喜欢”失败')
-      }
-    }
-  } catch (error: any) {
-    console.error('切换喜欢状态失败:', error)
-    MessagePlugin.error('操作失败，请稍后重试')
-  }
+      return previous
+    })
+  } catch(error) {MessagePlugin.error(error instanceof Error?error.message:'操作失败，请稍后重试')}
 }
 
 const onDownload = async () => {
@@ -717,6 +683,28 @@ const onDownload = async () => {
 
 // 分享对话框
 const shareDialogVisible = ref(false)
+const websiteShareSong = ref<MusicItem>()
+const writablePlaylists = ref<Playlist[]>([])
+const loadingWritablePlaylists = ref(false)
+const moreMenuProps: DropdownMenuProps = (option) =>
+  option?.key === 'add-to-playlist' ? { style: 'max-height: 50vh; overflow-y: auto' } : {}
+
+function onMoreMenuShow(open: boolean) {
+  isMoreMenuOpen.value = open
+  if (!open || !currentTrack.value || loadingWritablePlaylists.value) return
+  loadingWritablePlaylists.value = true
+  void loadWritablePlaylists()
+    .then((playlists) => { writablePlaylists.value = playlists })
+    .catch(() => { writablePlaylists.value = [] })
+    .finally(() => { loadingWritablePlaylists.value = false })
+}
+
+function addCurrentTrackToPlaylist(key: string) {
+  const track = currentTrack.value
+  const playlist = writablePlaylists.value.find((item) => item.id === key)
+  if (!track || !playlist) return
+  void changePlaylistTracks('playlist.addTracks', playlist, [track], !!playlist.meta?.isCloudOnly)
+}
 
 // 一起听入口对话框（创建/加入二选一）
 const listenTogetherEntryVisible = ref(false)
@@ -812,10 +800,10 @@ const applyPlaybackRate = (rate: number) => {
   const a = Audio.value.audioA
   const b = Audio.value.audioB
   try {
-    if (a) a.playbackRate = rate
+    if (a) a.playbackRate = crossfadeManager.playbackRateFor(a, rate)
   } catch {}
   try {
-    if (b) b.playbackRate = rate
+    if (b) b.playbackRate = crossfadeManager.playbackRateFor(b, rate)
   } catch {}
 }
 const setPlaybackRate = (rate: number) => {
@@ -825,22 +813,6 @@ const setPlaybackRate = (rate: number) => {
 }
 
 // 音质切换相关
-const qualityDisplayMap: Record<string, string> = {
-  low: '标准',
-  standard: '高品质',
-  high: '超高品质',
-  lossless: '无损',
-  '128k': '标准 128K',
-  '192k': '高品质 192K',
-  '320k': '超高品质 320K',
-  flac: '无损 FLAC',
-  flac24bit: '高解析度无损',
-  hires: '高清臻音',
-  atmos: '沉浸环绕声',
-  master: '超清母带'
-}
-
-const getQualityDisplayName = (quality: string) => qualityDisplayMap[quality] || quality
 
 // 当前歌曲是否支持音质切换（来自插件音源、且非 service 插件直链）
 const canSwitchQuality = computed(() => {
@@ -873,13 +845,8 @@ const switchQuality = async (quality: string) => {
   if (!quality || quality === currentQuality.value) return
   if (!canSwitchQuality.value) return
 
-  if (dlnaStore.currentDevice) {
-    MessagePlugin.warning('投屏模式下暂不支持切换音质')
-    return
-  }
-
   const src = (songInfo.value as any).source
-  const currentSong = list.value.find((s) => s.songmid === userInfo.value.lastPlaySongId)
+  const currentSong = restoredSong(list.value, userInfo.value, songInfo.value)
   if (!currentSong) {
     MessagePlugin.warning('当前没有正在播放的歌曲')
     return
@@ -889,14 +856,10 @@ const switchQuality = async (quality: string) => {
   // 取消可能正在进行的无感过渡，避免新旧 URL 抢占
   crossfadeManager.cancel()
 
-  const savedTime = Audio.value.currentTime || Audio.value.audio?.currentTime || 0
-  const wasPlaying = Audio.value.isPlay && !!Audio.value.audio && !Audio.value.audio.paused
-
-  if (!userInfo.value.sourceQualityMap) userInfo.value.sourceQualityMap = {}
-  userInfo.value.sourceQualityMap[src] = quality
-  if (userInfo.value.selectSources === src) {
-    userInfo.value.selectQuality = quality
-  }
+  const key = songKey(currentSong)
+  const previousUrl = Audio.value.url
+  const previousDevice = dlnaStore.currentDevice?.location
+  const sameTrack = () => !isLoadingSong.value && songKey(songInfo.value) === key
 
   const hideLoading = MessagePlugin.loading({
     content: `正在切换到${getQualityDisplayName(quality)}...`,
@@ -911,65 +874,65 @@ const switchQuality = async (quality: string) => {
   }
 
   try {
-    const newUrl = await getSongRealUrl(_.cloneDeep(toRaw(currentSong)) as any)
-    if (!newUrl || (typeof newUrl === 'string' && newUrl.includes('error'))) {
-      throw new Error('获取播放链接失败')
-    }
-
-    // 关键：先置 isPlay=false，避免 setUrl 内部触发 stop() 的异步音量淡出
-    // （否则后续 play() 时音量已被淡到 0，听起来像没有恢复播放）
-    Audio.value.isPlay = false
-    const a = Audio.value.audio
-    if (a) {
-      try {
-        a.pause()
-      } catch {}
-    }
-
-    controlAudio.setUrl(newUrl)
-
-    // 等待 GlobalAudio 中 srcA/srcB watcher 完成（pause -> nextTick -> load()）
-    // 否则其延迟的 load() 会在我们调用 play() 之后再触发一次重置，
-    // 表现为：刚切换到新音质就立刻被暂停。
-    await nextTick()
-    await nextTick()
-
-    if (Audio.value.audio) {
-      // 恢复用户音量（防止被前一次 stop 的淡出残留为 0）
-      Audio.value.audio.volume = (Audio.value.volume || 0) / 100
-
-      await waitForAudioReady(Audio.value.audio)
-      Audio.value.audio.currentTime = savedTime
-      controlAudio.setCurrentTime(savedTime)
-
-      if (wasPlaying) {
-        try {
-          await controlAudio.start()
-        } catch (e) {
-          console.warn('恢复播放失败:', e)
-        }
+    let resolvedQuality = quality
+    const newUrl = await getSongRealUrl(_.cloneDeep(toRaw(currentSong)), {
+      target: { source: src, quality },
+      skipCachedAudio: true,
+      report: (result) => {
+        resolvedQuality = result.quality ?? quality
       }
-    }
+    })
+    if (!sameTrack() || Audio.value.url !== previousUrl ||
+        dlnaStore.currentDevice?.location !== previousDevice) return
+    if (!(await replacePlaybackQuality(newUrl, sameTrack, duration => verifyTrackDuration(currentSong, duration)))) return
 
-    closeLoading()
-    MessagePlugin.success(`已切换到${getQualityDisplayName(quality)}`)
-  } catch (e: any) {
-    console.error('切换音质失败:', e)
-    closeLoading()
-    MessagePlugin.error('切换音质失败：' + (e?.message || '未知错误'))
+    userInfo.value.sourceQualityMap ??= {}
+    userInfo.value.sourceQualityMap[src] = resolvedQuality
+    if (userInfo.value.selectSources === src) userInfo.value.selectQuality = resolvedQuality
+    MessagePlugin.success(`已切换到${getQualityDisplayName(resolvedQuality)}`)
+  } catch (error) {
+    if (sameTrack()) MessagePlugin.error('切换音质失败：' + (error as Error).message)
   } finally {
+    closeLoading()
     switchingQuality.value = false
   }
 }
 
 // 更多菜单选项
 const moreMenuOptions = computed(() => {
-  const opts: any[] = [
+  const shareOptions: DropdownOption[] = [
+    { label: '分享到社区', key: 'share:community', icon: () => h(ChatBubble1Icon, { size: '14' }) }
+  ]
+  if (trackCapabilities.value.websiteShare) {
+    shareOptions.push({
+      label: '分享到社交软件',
+      key: 'share:website',
+      icon: () => h(LinkIcon, { size: '14' })
+    })
+  }
+  const playlists = writablePlaylists.value.filter(
+    (item) => currentTrack.value?.source !== 'local' || !item.meta?.isCloudOnly
+  )
+  const opts: DropdownOption[] = [
     {
       label: '分享',
       key: 'share',
       icon: () => h(ShareIcon, { size: '16' }),
-      disabled: !songInfo.value.songmid
+      disabled: !currentTrack.value,
+      children: shareOptions
+    },
+    {
+      label: '添加到歌单',
+      key: 'add-to-playlist',
+      icon: () => h(FolderIcon, { size: '16' }),
+      disabled: !currentTrack.value,
+      children: playlists.length
+        ? playlists.map(({ id, name }) => ({ label: name, key: 'playlist:' + id }))
+        : [{
+            label: loadingWritablePlaylists.value ? '正在加载歌单…' : '暂无可添加的歌单',
+            key: 'playlist-empty',
+            disabled: true
+          }]
     }
   ]
 
@@ -1021,7 +984,7 @@ const moreMenuOptions = computed(() => {
       label: cur ? `音质 · ${getQualityDisplayName(cur)}` : '音质',
       key: 'quality',
       icon: () => h(SoundIcon, { size: '16' }),
-      disabled: !songInfo.value.songmid || switchingQuality.value,
+      disabled: !songInfo.value.songmid || switchingQuality.value || isLoadingSong.value,
       children: currentSourceQualities.value.map((q) => ({
         label: getQualityDisplayName(q),
         key: `quality:${q}`,
@@ -1034,6 +997,11 @@ const moreMenuOptions = computed(() => {
     })
   }
 
+  opts.push({
+    label: '伴唱模式（Beta）',
+    key: 'karaoke',
+    icon: () => h(MicrophoneIcon, { size: '16' })
+  })
   opts.push({
     label: `播放倍速 · ${formatRate(playbackRate.value)}`,
     key: 'rate',
@@ -1112,12 +1080,38 @@ const moreMenuOptions = computed(() => {
     })
   }
 
+  opts.push({
+    label: '关于',
+    key: 'playback-about',
+    icon: () => h(InfoCircleIcon, { size: '16' }),
+    children: [
+      {
+        label: '歌曲来源链路',
+        key: 'playback-trace',
+        icon: () => h(LinkIcon, { size: '14' })
+      }
+    ]
+  })
   return opts
 })
 
+const showPlaybackTrace = ref(false)
 const handleMoreMenuSelect = (key: string) => {
-  if (key === 'share') {
-    if (!songInfo.value.songmid) return
+  if (key === 'karaoke') { showKaraoke.value = true; return }
+  if (key === 'playback-trace') {
+    showPlaybackTrace.value = true
+    return
+  }
+  if (key.startsWith('playlist:')) {
+    addCurrentTrackToPlaylist(key.slice('playlist:'.length))
+    return
+  }
+  if (key === 'share:community' && currentTrack.value) {
+    openCommunityShare({ type: 'song', song: currentTrack.value })
+    return
+  }
+  if (key === 'share:website' && currentTrack.value && trackCapabilities.value.websiteShare) {
+    websiteShareSong.value = { ...currentTrack.value }
     shareDialogVisible.value = true
     return
   }
@@ -1362,45 +1356,18 @@ const handleProgressMouseLeave = () => {
   isCursorOverProgress.value = false
 }
 
+const showSeekError = (error: Error) => MessagePlugin.warning('无法跳转播放位置：' + error.message)
+
 // 进度条拖动处理
-const handleProgressClick = (event: MouseEvent) => {
-  if (dlnaStore.currentDevice) {
-    MessagePlugin.warning('投屏模式下不支持拖拽进度')
-    return
-  }
-  if (!progressRef.value) return
-
-  const rect = progressRef.value.getBoundingClientRect()
-  const offsetX = event.clientX - rect.left
-  const percentage = (offsetX / rect.width) * 100
-
-  // 更新临时进度值，使UI立即响应
-  tempProgressPercentage.value = percentage
-  cursorProgressPercentage.value = percentage
-
-  const wasPlaying = Audio.value.isPlay
-  const newTime = (percentage / 100) * Audio.value.duration
-  if (dlnaStore.currentDevice) {
-    // Pause local audio while DLNA seeks/buffers
-    if (Audio.value.audio && !Audio.value.audio.paused) {
-      Audio.value.audio.pause()
-    }
-    dlnaStore.seek(newTime).then(() => {
-      seekTo(newTime)
-      // Wait a bit for DLNA to buffer, then sync and resume
-      setTimeout(async () => {
-        if (wasPlaying && Audio.value.audio) {
-          const position = await dlnaStore.getPosition()
-          if (position && typeof position === 'number') {
-            Audio.value.audio.currentTime = position
-          }
-          Audio.value.audio.play().catch(() => {})
-        }
-      }, 1000)
-    })
-  } else {
-    seekTo(newTime)
-  }
+const handleProgressKey = (event: KeyboardEvent) => {
+  const duration = Audio.value.duration
+  if (!Number.isFinite(duration) || !duration) return
+  const current = Audio.value.currentTime
+  const target = ({ ArrowLeft: current - 5, ArrowRight: current + 5, Home: 0, End: duration } as Record<string, number>)[event.key]
+  if (typeof target !== 'number') return
+  event.preventDefault()
+  event.stopPropagation()
+  void seekTo(Math.max(0, Math.min(duration, target))).catch(showSeekError)
 }
 
 const handleProgressDragMove = (event: MouseEvent) => {
@@ -1427,30 +1394,8 @@ const handleProgressDragEnd = (event: MouseEvent) => {
   const rect = progressRef.value.getBoundingClientRect()
   const offsetX = Math.max(0, Math.min(event.clientX - rect.left, rect.width))
   const percentage = (offsetX / rect.width) * 100
-  const wasPlaying = Audio.value.isPlay
   const newTime = (percentage / 100) * Audio.value.duration
-
-  if (dlnaStore.currentDevice) {
-    // Pause local audio while DLNA seeks/buffers
-    if (Audio.value.audio && !Audio.value.audio.paused) {
-      Audio.value.audio.pause()
-    }
-    dlnaStore.seek(newTime).then(() => {
-      seekTo(newTime)
-      // Wait a bit for DLNA to buffer, then sync and resume
-      setTimeout(async () => {
-        if (wasPlaying && Audio.value.audio) {
-          const position = await dlnaStore.getPosition()
-          if (position && typeof position === 'number') {
-            Audio.value.audio.currentTime = position
-          }
-          Audio.value.audio.play().catch(() => {})
-        }
-      }, 1000)
-    })
-  } else {
-    seekTo(newTime)
-  }
+  void seekTo(newTime).catch(showSeekError)
 
   isDraggingProgress.value = false
   window.removeEventListener('mousemove', handleProgressDragMove)
@@ -1458,10 +1403,7 @@ const handleProgressDragEnd = (event: MouseEvent) => {
 }
 
 const handleProgressDragStart = (event: MouseEvent) => {
-  if (dlnaStore.currentDevice) {
-    MessagePlugin.warning('投屏模式下不支持拖拽进度')
-    return
-  }
+  if (!Number.isFinite(Audio.value.duration) || !Audio.value.duration) return
   event.preventDefault()
   document.querySelector('.progress-handle')?.classList.add('dragging')
 
@@ -1472,16 +1414,23 @@ const handleProgressDragStart = (event: MouseEvent) => {
 
 // 歌曲信息由全局播放管理器提供
 const maincolor = computed(() => player.value.coverDetail.mainColor || 'var(--td-brand-color-5)')
+// 底栏覆盖在流沙背景上时使用白色，收起播放页后恢复封面取色。
+const useWhiteControls = computed(
+  () => showFullPlay.value && playSetting.getBackgroundRenderer === 'titanium'
+)
+const controlAccentColor = computed(() => (useWhiteControls.value ? '#fff' : maincolor.value))
 const startmaincolor = computed(() => {
   const c = player.value.coverDetail.ColorObject
   if (c) return `rgba(${c.r},${c.g},${c.b},.2)`
   return 'rgba(0, 0, 0, 1)'
 })
-const contrastTextColor = computed(
-  () => player.value.coverDetail.textColor || 'var(--player-text-idle)'
+const contrastTextColor = computed(() =>
+  useWhiteControls.value ? '#fff' : player.value.coverDetail.textColor || 'var(--player-text-idle)'
 )
-const hoverColor = computed(
-  () => player.value.coverDetail.hoverColor || 'var(--player-text-hover-idle)'
+const hoverColor = computed(() =>
+  useWhiteControls.value
+    ? '#fff'
+    : player.value.coverDetail.hoverColor || 'var(--player-text-hover-idle)'
 )
 // 音量条未填充段背景:
 // 这里的对比关系是"已填充段(maincolor)"紧贴"未填充段",
@@ -1503,15 +1452,22 @@ const volumeTrackBg = computed(() => {
 // 音量弹窗容器背景:用主色亮度判定,选择反向雾色
 // 容器要"托住"整个弹窗,和主色形成对比
 const volumePopupBg = computed(() => {
+  if (useWhiteControls.value) return 'rgba(0,0,0,0.7)'
   const c = player.value.coverDetail.ColorObject
   if (c == null) return 'rgba(255,255,255,0.65)'
   const luminance = (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255
   // 亮主色 -> 深雾容器; 暗主色 -> 浅雾容器
   return luminance > 0.5 ? 'rgba(0,0,0,0.7)' : 'rgba(255,255,255,0.65)'
 })
-const playbg = computed(() => player.value.coverDetail.playBg || 'var(--player-btn-bg-idle)')
-const playbghover = computed(
-  () => player.value.coverDetail.playBgHover || 'var(--player-btn-bg-hover-idle)'
+const playbg = computed(() =>
+  useWhiteControls.value
+    ? 'rgba(255,255,255,0.16)'
+    : player.value.coverDetail.playBg || 'var(--player-btn-bg-idle)'
+)
+const playbghover = computed(() =>
+  useWhiteControls.value
+    ? 'rgba(255,255,255,0.25)'
+    : player.value.coverDetail.playBgHover || 'var(--player-btn-bg-hover-idle)'
 )
 
 const bg = ref('var(--player-bg-default)')
@@ -1528,6 +1484,7 @@ watch(
 )
 
 watch(showFullPlay, (val) => {
+  showKaraoke.value = false
   if (val) {
     console.log('背景hei')
     bg.value = '#00000020'
@@ -1541,7 +1498,7 @@ watch(showFullPlay, (val) => {
   <div
     class="player-container"
     :style="!showFullPlay && 'box-shadow: none'"
-    :class="{ 'full-play-idle': isFullPlayIdle && showFullPlay && !isMoreMenuOpen }"
+    :class="{ 'full-play-idle': isFullPlayIdle && showFullPlay && !isMoreMenuOpen && !showKaraoke }"
     @click.stop="toggleFullPlay"
   >
     <!-- 进度条 -->
@@ -1550,7 +1507,15 @@ watch(showFullPlay, (val) => {
         ref="progressRef"
         class="progress-bar"
         @mousedown="handleProgressDragStart($event)"
-        @click.stop="handleProgressClick"
+        role="slider"
+        aria-label="播放进度"
+        aria-valuemin="0"
+        :aria-valuemax="Math.round(Audio.duration || 0)"
+        :aria-valuenow="Math.round(Audio.currentTime || 0)"
+        :aria-disabled="!Audio.duration"
+        tabindex="0"
+        @keydown="handleProgressKey"
+        @click.stop
         @mouseenter="handleProgressMouseEnter"
         @mousemove="handleProgressMouseMove"
         @mouseleave="handleProgressMouseLeave"
@@ -1598,12 +1563,12 @@ watch(showFullPlay, (val) => {
       <!-- 左侧：封面 + 歌曲信息 + 歌曲操作 -->
       <div class="left-section">
         <div v-if="songInfo.songmid" class="album-cover">
-          <img :src="player.cover || songCover" alt="专辑封面" />
+          <PlayerCover :src="player.cover" alt="专辑封面" />
         </div>
 
         <div class="song-info">
-          <div class="song-name">{{ songInfo.name }}</div>
-          <div class="artist-name">{{ songInfo.singer }}</div>
+          <ScrollingText class="song-name" :text="songInfo.name" :title="songInfo.name" active />
+          <ScrollingText class="artist-name" :text="songInfo.singer" :title="songInfo.singer" active />
         </div>
 
         <div class="left-actions">
@@ -1613,7 +1578,7 @@ watch(showFullPlay, (val) => {
               variant="text"
               shape="circle"
               :disabled="!songInfo.songmid"
-              @click.stop="onToggleLike"
+              @click.stop="onToggleLike()"
             >
               <heart-icon
                 :fill-color="isLiked ? ['#FF7878', '#FF7878'] : ''"
@@ -1635,7 +1600,7 @@ watch(showFullPlay, (val) => {
             </t-button>
           </t-tooltip>
           <Transition name="comment-fade" mode="out-in" appear>
-            <div v-if="songInfo.source !== 'local' && showFullPlay" class="comment-btn-wrapper">
+            <div v-if="currentTrack && trackCapabilities.comments && showFullPlay" class="comment-btn-wrapper">
               <t-tooltip content="评论">
                 <t-button
                   class="control-btn"
@@ -1658,15 +1623,16 @@ watch(showFullPlay, (val) => {
             trigger="click"
             placement="top-start"
             :options="moreMenuOptions"
+            :menu-props="moreMenuProps"
             @select="handleMoreMenuSelect"
-            @update:show="(s: boolean) => (isMoreMenuOpen = s)"
+            @update:show="onMoreMenuShow"
           >
             <t-button
               class="control-btn"
               shape="circle"
               variant="text"
-              :disabled="!songInfo.songmid"
-              @click.stop
+              aria-label="更多播放选项"
+              @click.stop="moreAnchor = $event.currentTarget as HTMLElement"
             >
               <ellipsis-icon size="18" />
             </t-button>
@@ -1720,6 +1686,7 @@ watch(showFullPlay, (val) => {
         </div>
 
         <div class="extra-controls">
+          <PluginSlot name="player.actions" placement="bar" />
           <!-- 一起听房间面板入口 —— 仅在房间内显示,点击直接展开房间浮层 -->
           <t-tooltip
             v-if="listenTogetherStore.isInRoom"
@@ -1739,6 +1706,7 @@ watch(showFullPlay, (val) => {
           <t-tooltip :content="playModeTip">
             <t-button
               class="control-btn mode-btn"
+              :aria-label="'切换播放模式，当前' + playModeTip"
               shape="circle"
               variant="text"
               @click.stop="updatePlayMode"
@@ -1833,6 +1801,18 @@ watch(showFullPlay, (val) => {
     />
   </div>
 
+  <PlaybackTraceDialog
+    v-model:show="showPlaybackTrace"
+    :full-screen="showFullPlay"
+    :active-song="songInfo.name"
+    :cover="player.cover"
+    :accent="maincolor"
+  />
+
+  <KaraokePanel :show="showKaraoke" :full-screen="showFullPlay" :anchor="moreAnchor"
+    :rate="playbackRate" :casting="!!dlnaStore.currentDevice" @rate="setPlaybackRate"
+    @close="showKaraoke = false" @downloads="openModelDownloads" />
+
   <!-- 播放列表组件 -->
   <PlaylistDrawer
     ref="playlistDrawerRef"
@@ -1847,7 +1827,17 @@ watch(showFullPlay, (val) => {
   <CrossfadeHint />
 
   <!-- 分享对话框 -->
-  <ShareSongDialog v-model="shareDialogVisible" />
+  <ShareSongDialog v-model="shareDialogVisible" :song="websiteShareSong" />
+  <PostCreateDialog
+    :visible="!!communityShareDraft"
+    :initial-song="communityShareDraft?.type === 'song' ? communityShareDraft.song : undefined"
+    :initial-playlist="communityShareDraft?.type === 'playlist' ? communityShareDraft.playlist : undefined"
+    @update:visible="(visible) => { if (!visible) closeCommunityShare() }"
+    @created="(post) => {
+      communityShareEvents.emit('created', post)
+      MessagePlugin.success('笔记已发布')
+    }"
+  />
 
   <!-- 一起听入口对话框 -->
   <ListenTogetherEntryDialog v-model="listenTogetherEntryVisible" :mode="listenTogetherEntryMode" />
@@ -1991,9 +1981,10 @@ watch(showFullPlay, (val) => {
 .player-container {
   box-shadow: 0px -2px 20px 0px #00000039;
   position: fixed;
-  bottom: 0;
+  // Cover Chromium's fractional-DPI rounding pixel at the window edges.
+  bottom: -1px;
   left: 0;
-  right: 0;
+  right: -1px;
   transition:
     transform 0.5s cubic-bezier(0.34, 1.56, 0.64, 1),
     background 0.3s;
@@ -2002,7 +1993,7 @@ watch(showFullPlay, (val) => {
   backdrop-filter: blur(30px) saturate(1.5);
   -webkit-backdrop-filter: blur(30px) saturate(1.5);
   z-index: 1000;
-  height: var(--play-bottom-height);
+  height: calc(var(--play-bottom-height) + 1px);
   display: flex;
   flex-direction: column;
 
@@ -2229,14 +2220,6 @@ watch(showFullPlay, (val) => {
     overflow: hidden;
     margin-right: 12px;
     flex-shrink: 0;
-
-    img {
-      user-select: none;
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      -webkit-user-drag: none;
-    }
   }
 
   .song-info {
@@ -2264,6 +2247,7 @@ watch(showFullPlay, (val) => {
 
 /* 左侧操作按钮 */
 .left-actions {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -2396,6 +2380,15 @@ watch(showFullPlay, (val) => {
     display: flex;
     align-items: center;
     gap: 10px;
+    color: v-bind(contrastTextColor);
+
+    :deep(.plugin-slot:not(:has([data-surface-empty]))) {
+      width: auto;
+      height: auto;
+      display: inline-flex;
+      align-items: center;
+      overflow: visible;
+    }
 
     .control-btn {
       background: transparent;
@@ -2419,12 +2412,12 @@ watch(showFullPlay, (val) => {
       }
 
       &.lt-room-btn {
-        color: v-bind(maincolor);
+        color: v-bind(controlAccentColor);
         animation: lt-room-btn-pulse 2.4s ease-in-out infinite;
         transition: transform 0.15s ease;
 
         &:hover {
-          color: v-bind(maincolor);
+          color: v-bind(controlAccentColor);
           animation-play-state: paused;
           transform: scale(1.12);
         }
@@ -2483,7 +2476,7 @@ watch(showFullPlay, (val) => {
 
 .volume-value {
   font-size: 12.5px;
-  color: v-bind(maincolor);
+  color: v-bind(controlAccentColor);
   margin-top: 8px;
   font-weight: 900;
   text-shadow:

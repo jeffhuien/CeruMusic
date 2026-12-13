@@ -4,7 +4,7 @@
  * This software is the confidential and proprietary information of 时迁酱.
  * Unauthorized copying of this file, via any medium is strictly prohibited.
  *
- * @author 时迁酱，无聊的霜霜，Star
+ * @author 时迁酱，无聊的霜霜
  * @since 2025-9-20
  * @version 1.0
  */
@@ -35,6 +35,7 @@ export interface PluginNoticeData {
   timestamp?: number
   pluginName?: string
   pluginId?: string
+  guestId?: string
 }
 
 export interface DialogNotice {
@@ -43,6 +44,7 @@ export interface DialogNotice {
   timestamp: number
   pluginName: string
   pluginId?: string
+  guestId?: string
   dialogType: 'update' | 'info' | 'error' | 'warning' | 'success'
   title: string
   message: string
@@ -108,7 +110,7 @@ export function sendPluginNotice(noticeData: PluginNoticeData, pluginName?: stri
     // console.log(`[CeruMusic] 插件通知: ${noticeData.type}`, noticeData.data)
 
     // 获取主窗口实例
-    if (!mainWindow) {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
       console.warn('[CeruMusic] 未找到主窗口，无法发送通知')
       return
     }
@@ -119,7 +121,8 @@ export function sendPluginNotice(noticeData: PluginNoticeData, pluginName?: stri
       data: noticeData.data,
       timestamp: noticeData.timestamp || Date.now(),
       pluginName: pluginName || noticeData.pluginName || 'Unknown Plugin',
-      pluginId: noticeData.pluginId
+      pluginId: noticeData.pluginId,
+      guestId: noticeData.guestId
     }
 
     // 根据通知类型处理不同的逻辑

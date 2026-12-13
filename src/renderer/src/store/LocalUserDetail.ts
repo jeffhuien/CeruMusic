@@ -1,5 +1,7 @@
+import { getMusicStorage, setMusicStorage } from '@renderer/services/musicDataPersistence'
+import { normalizeMusicItem, sameSong, songKey, selectSong, restoredSong } from '@common/musicItem'
 import { defineStore } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, effectScope, ref, watch } from 'vue'
 import { ControlAudioStore } from '@renderer/store/ControlAudio'
 
 import type { SongList } from '@renderer/types/audio'
@@ -12,12 +14,26 @@ export const LocalUserDetailStore = defineStore(
     const userInfo = ref<UserInfo>({})
     const initialization = ref(false)
     const isWatchStarted = ref(false) // 防止重复创建 watch
+    const persistenceScope = effectScope()
+    function persistUserInfo() {
+      // Available providers are a runtime snapshot, not user preferences.
+      const { supportedSources: _runtimeSources, ...preferences } = userInfo.value
+      const serialized = JSON.stringify(preferences)
+      if (getMusicStorage('userInfo') !== serialized) setMusicStorage('userInfo', serialized)
+    }
 
     function init(): void {
-      const UserInfoLocal = localStorage.getItem('userInfo')
-      const ListLocal = localStorage.getItem('songList')
+      if (initialization.value) return
+      const UserInfoLocal = getMusicStorage('userInfo')
+      const ListLocal = getMusicStorage('songList')
       if (UserInfoLocal) {
-        userInfo.value = JSON.parse(UserInfoLocal) as UserInfo
+        try {
+          const parsed = JSON.parse(UserInfoLocal)
+          userInfo.value =
+            parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+        } catch {
+          userInfo.value = {}
+        }
         if (!userInfo.value.sourceQualityMap) userInfo.value.sourceQualityMap = {}
       } else {
         userInfo.value = {
@@ -30,18 +46,31 @@ export const LocalUserDetailStore = defineStore(
           sourceQualityMap: {},
           hasGuide: false
         }
-        localStorage.setItem('userInfo', JSON.stringify(userInfo.value))
+        setMusicStorage('userInfo', JSON.stringify(userInfo.value))
       }
       if (ListLocal) {
-        list.value = JSON.parse(ListLocal) as SongList[]
+        try {
+          const parsed = JSON.parse(ListLocal)
+          list.value = Array.isArray(parsed)
+            ? parsed.flatMap((song) => {
+                try {
+                  return [normalizeMusicItem(song)]
+                } catch {
+                  return []
+                }
+              })
+            : []
+        } catch {
+          list.value = []
+        }
       } else {
         list.value = []
-        localStorage.setItem('songList', JSON.stringify([]))
+        setMusicStorage('songList', JSON.stringify([]))
       }
       console.log('init local user detail')
       initialization.value = true
       const Audio = ControlAudioStore()
-      startWatch()
+      persistenceScope.run(startWatch)
       Audio.setVolume(userInfo.value.volume as number)
     }
     function startWatch() {
@@ -55,7 +84,7 @@ export const LocalUserDetailStore = defineStore(
       watch(
         list,
         (newVal) => {
-          localStorage.setItem('songList', JSON.stringify(newVal))
+          setMusicStorage('songList', JSON.stringify(newVal.map(normalizeMusicItem)))
         },
         {
           deep: true
@@ -64,16 +93,31 @@ export const LocalUserDetailStore = defineStore(
       watch(
         userInfo,
         (newVal) => {
-          localStorage.setItem('userInfo', JSON.stringify(newVal))
+          const { supportedSources: _runtimeSources, ...preferences } = newVal
+          setMusicStorage('userInfo', JSON.stringify(preferences))
         },
         {
           deep: true
         }
       )
+      // Commit deliberate selections immediately, including a close in the same tick.
+      watch(
+        () => [
+          userInfo.value.selectSources,
+          userInfo.value.selectQuality,
+          userInfo.value.sourceQualityMap,
+          userInfo.value.sourcePluginMap,
+          userInfo.value.capabilityPluginMap,
+          userInfo.value.uiPluginMap
+        ],
+        persistUserInfo,
+        { deep: true, flush: 'sync' }
+      )
     }
 
     function addSong(song: SongList) {
-      if (!list.value.find((item) => item.songmid === song.songmid)) {
+      song = normalizeMusicItem(song)
+      if (!list.value.find((item) => sameSong(item, song))) {
         list.value.push(song)
       }
 
@@ -81,7 +125,8 @@ export const LocalUserDetailStore = defineStore(
     }
 
     function addSongToFirst(song: SongList) {
-      const existingIndex = list.value.findIndex((item) => item.songmid === song.songmid)
+      song = normalizeMusicItem(song)
+      const existingIndex = list.value.findIndex((item) => sameSong(item, song))
       if (existingIndex !== -1) {
         // 如果歌曲已存在，将其移动到第一位
         const existingSong = list.value.splice(existingIndex, 1)[0]
@@ -93,43 +138,64 @@ export const LocalUserDetailStore = defineStore(
       return list.value
     }
 
+    const nextKeys = ref<string[]>([])
+    const nextQueuedSong = computed(() => {
+      if (!nextKeys.value.length) return undefined
+      const queued = new Map(list.value.map(song => [songKey(song), song]))
+      for (const key of nextKeys.value) {
+        const song = queued.get(key)
+        if (song) return song
+      }
+      return undefined
+    })
+
+    function queueNext(songs: SongList[]) {
+      const current = restoredSong(list.value, userInfo.value)
+      const moving = new Map<string, SongList>()
+      for (const item of songs) {
+        if (!sameSong(item, current)) moving.set(songKey(item), normalizeMusicItem(item))
+      }
+      if (!moving.size) return 0
+      const remaining = list.value.filter(item => !moving.has(songKey(item)))
+      const index = remaining.findIndex(item => sameSong(item, current))
+      list.value = remaining.slice(0, index + 1).concat(Array.from(moving.values()), remaining.slice(index + 1))
+      nextKeys.value = [...moving.keys(), ...nextKeys.value.filter(key => !moving.has(key))]
+      return moving.size
+    }
+
+    function consumeQueuedSong(song: SongList) {
+      if (!nextKeys.value.length) return
+      const key = songKey(song)
+      nextKeys.value = nextKeys.value.filter(value => value !== key)
+    }
+
     function removeSong(songId: number | string) {
-      const index = list.value.findIndex((item) => item.songmid === songId)
+      const selected = selectSong(list.value, songId)
+      const index = selected ? list.value.indexOf(selected) : -1
       if (index !== -1) {
         const newList = [...list.value]
+        consumeQueuedSong(newList[index])
         newList.splice(index, 1)
         list.value = newList
       }
     }
 
     function clearList() {
+      nextKeys.value = []
       list.value = []
     }
     function replaceSongList(songs: SongList[]) {
-      const seen1 = new Set<string | number>()
-      console.log(
-        'origin',
-        songs.filter((item) => {
-          const keyValue = item.songmid
-          if (seen1.has(keyValue)) {
-            return false
-          } else {
-            seen1.add(keyValue)
-            return true
-          }
-        })
-      )
-
-      const seen = new Set<string | number>()
+      const seen = new Set<string>()
       const deduped: SongList[] = []
-      for (const s of songs) {
-        const mid = (s as any).songmid
-        if (!seen.has(mid)) {
-          seen.add(mid)
-          deduped.push(s)
+      for (const value of songs) {
+        const song = normalizeMusicItem(value)
+        const key = songKey(song)
+        if (!seen.has(key)) {
+          seen.add(key)
+          deduped.push(song)
         }
       }
-      console.log('size', seen.size)
+      nextKeys.value = []
       list.value = deduped
       return list.value
     }
@@ -146,9 +212,13 @@ export const LocalUserDetailStore = defineStore(
       list,
       userInfo,
       initialization,
+      persistUserInfo,
       init,
       addSong,
       addSongToFirst,
+      queueNext,
+      nextQueuedSong,
+      consumeQueuedSong,
       removeSong,
       clearList,
       replaceSongList,

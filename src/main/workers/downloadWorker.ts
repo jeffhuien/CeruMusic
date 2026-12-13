@@ -5,8 +5,41 @@ import fs from 'fs'
 import fsPromise from 'fs/promises'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'url'
-import { parentPort, isMainThread } from 'worker_threads'
+import { parentPort, isMainThread, workerData } from 'worker_threads'
 import type { DownloadTask } from '../types/download'
+import { parseLocalLyrics, exportBuiltinLyrics } from '@common/localLyrics'
+import { lyricFileExtension, normalizeLyricFormat } from '@common/lyricFormats'
+import {
+  createProxyAgentPair,
+  isLocalOrPrivateHostname,
+  type ProxyRule
+} from '../utils/proxyAgents'
+import { applyTrustSystemCertificates } from '../services/systemCaTrust'
+
+// 下载 worker 由主进程在创建时传入当前网络代理规则(直连时为 null)
+const proxyRule = (workerData as { proxyRule?: ProxyRule | null } | null)?.proxyRule ?? null
+// “信任系统证书”快照：worker 是独立线程，默认 CA 需要在本线程内应用
+if ((workerData as { trustSystemCa?: boolean } | null)?.trustSystemCa) {
+  applyTrustSystemCertificates(true)
+}
+let cachedProxyAgents: ReturnType<typeof createProxyAgentPair> | null = null
+let cachedProxyAgentsKey = ''
+
+/** 目标 URL 应使用的代理 agents(直连/本地目标返回 null);单 worker 内缓存一份 */
+function buildProxyAgents(url: string) {
+  if (!proxyRule) return null
+  try {
+    if (isLocalOrPrivateHostname(new URL(url).hostname)) return null
+  } catch {
+    return null
+  }
+  const key = `${proxyRule.protocol}//${proxyRule.host}:${proxyRule.port}`
+  if (!cachedProxyAgents || cachedProxyAgentsKey !== key) {
+    cachedProxyAgents = createProxyAgentPair(proxyRule)
+    cachedProxyAgentsKey = key
+  }
+  return cachedProxyAgents
+}
 
 if (!isMainThread) {
   parentPort?.on('message', async (message: DownloadTask | { type: 'pause' | 'cancel' }) => {
@@ -52,8 +85,6 @@ let currentResponseStream: any = null
 
 // This worker will handle the download of a single song.
 // It receives song information and download options from the main thread.
-
-import { convertLrcFormat, convertToStandardLrc } from '../utils/lrcParser'
 
 const fileLock: Record<string, boolean> = {}
 
@@ -137,7 +168,7 @@ function resolveCoverExt(imgUrl: string, contentType?: string): string {
 }
 
 async function download(task: DownloadTask): Promise<any> {
-  const { url, filePath, songInfo, tagWriteOptions } = task
+  const { url, filePath, songInfo, tagWriteOptions, requestHeaders } = task
   const tempFilePath = filePath + '.temp'
 
   if (fileLock[filePath]) {
@@ -153,7 +184,11 @@ async function download(task: DownloadTask): Promise<any> {
   fileLock[filePath] = true
 
   try {
-    await fsPromise.mkdir(path.dirname(filePath), { recursive: true })
+    const directory = path.dirname(filePath)
+    // Windows 对已存在的磁盘根目录执行 recursive mkdir 仍会报 EPERM。
+    if (!fs.existsSync(directory)) {
+      await fsPromise.mkdir(directory, { recursive: true })
+    }
 
     let startByte = 0
     if (fs.existsSync(tempFilePath)) {
@@ -186,16 +221,20 @@ async function download(task: DownloadTask): Promise<any> {
         remainingTime: 0
       })
     } else {
-      const headers: Record<string, string> = {}
+      const headers: Record<string, string> = { ...requestHeaders }
       if (startByte > 0) {
         headers.Range = `bytes=${startByte}-`
       }
 
+      const agents = buildProxyAgents(url)
       const response = await axios({
         method: 'GET',
         url: url,
         responseType: 'stream',
-        headers
+        headers,
+        // 代理由主进程网络设置决定;显式关闭以避免环境变量代理干扰
+        proxy: false,
+        ...(agents ? { httpAgent: agents.httpAgent, httpsAgent: agents.httpsAgent } : {})
       })
       currentResponseStream = response.data
 
@@ -274,13 +313,39 @@ async function processSongFiles(songPath: string, songInfo: any, tagWriteOptions
   const baseName = path.basename(songPath, path.extname(songPath))
   const dirName = path.dirname(songPath)
   let coverPath: string | undefined
+  let lyricText = ''
+  if ((tagWriteOptions.lyrics || tagWriteOptions.downloadLyrics) && songInfo?.lrc) {
+    try {
+      const format = normalizeLyricFormat(tagWriteOptions.lyricFormat)
+      if (!format) throw new Error('不支持的歌词导出格式')
+      if (songInfo.lyricExportFormat === format) lyricText = songInfo.lrc
+      else {
+        const document = parseLocalLyrics(songInfo.lrc, {
+          pluginId: 'local.library',
+          providerId: 'local',
+          kind: 'track',
+          id: String(songInfo.songmid ?? songInfo.hash ?? baseName)
+        })
+        if (!document) throw new Error('无法识别下载歌词的原始格式')
+        lyricText = exportBuiltinLyrics(document, format)?.text || ''
+      }
+    } catch (error) {
+      console.warn('转换下载歌词失败:', error)
+    }
+  }
 
   try {
     if (tagWriteOptions.cover && songInfo?.img) {
       try {
+        const coverAgents = buildProxyAgents(songInfo.img)
         const coverRes = await axios.get(songInfo.img, {
           responseType: 'arraybuffer',
-          timeout: 10000
+          timeout: 10000,
+          // 代理由主进程网络设置决定;显式关闭以避免环境变量代理干扰
+          proxy: false,
+          ...(coverAgents
+            ? { httpAgent: coverAgents.httpAgent, httpsAgent: coverAgents.httpsAgent }
+            : {})
         })
         const ct = (coverRes.headers?.['content-type'] as string) || undefined
         const coverExt = resolveCoverExt(songInfo.img, ct)
@@ -292,16 +357,10 @@ async function processSongFiles(songPath: string, songInfo: any, tagWriteOptions
       }
     }
 
-    if (tagWriteOptions.downloadLyrics && songInfo?.lrc) {
+    if (tagWriteOptions.downloadLyrics && lyricText) {
       try {
-        const lrcPath = path.join(dirName, `${baseName}.lrc`)
-        const lrcContent =
-          tagWriteOptions.lyricFormat === 'word-by-word'
-            ? convertLrcFormat(songInfo.lrc)
-            : convertToStandardLrc(songInfo.lrc)
-        if (lrcContent) {
-          await fsPromise.writeFile(lrcPath, lrcContent)
-        }
+        const lyricPath = path.join(dirName, `${baseName}.${lyricFileExtension(tagWriteOptions)}`)
+        await fsPromise.writeFile(lyricPath, lyricText)
       } catch (error) {
         console.warn('单独下载歌词文件失败:', error)
       }
@@ -322,11 +381,8 @@ async function processSongFiles(songPath: string, songInfo: any, tagWriteOptions
     songFile.tag.performers = artists
     songFile.tag.albumArtists = artists
 
-    if (tagWriteOptions.lyrics && songInfo?.lrc) {
-      songFile.tag.lyrics =
-        tagWriteOptions.lyricFormat === 'word-by-word'
-          ? convertLrcFormat(songInfo.lrc)
-          : convertToStandardLrc(songInfo.lrc)
+    if (tagWriteOptions.lyrics && lyricText) {
+      songFile.tag.lyrics = lyricText
     }
 
     if (coverPath && fs.existsSync(coverPath)) {
@@ -338,7 +394,7 @@ async function processSongFiles(songPath: string, songInfo: any, tagWriteOptions
     }
     songFile.dispose()
   } catch (error) {
-    console.warn('写入音乐元信息或LRC文件失败:', error)
+    console.warn('写入音乐元信息或歌词文件失败:', error)
   } finally {
     if (coverPath && fs.existsSync(coverPath)) {
       await fsPromise.unlink(coverPath).catch(() => {})
